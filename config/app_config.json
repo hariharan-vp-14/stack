@@ -1,0 +1,9 @@
+{
+  "application": {
+    "name": "SmartStock",
+    "version": "0.1.0"
+  },
+  "database": {
+    "file": "smartstock.db"
+  }
+}

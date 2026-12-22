@@ -1,0 +1,36 @@
+# Build output
+/build/
+/dist/
+/out/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+build.ninja
+.ninja_*/
+
+# Qt
+*.pro.user
+*.moc
+moc_*.cpp
+qrc_*.cpp
+ui_*.h
+Makefile
+
+# Compilers and IDE
+*.o
+*.obj
+*.exe
+*.dll
+*.a
+*.lib
+*.pdb
+.vscode/
+
+# Archives and runtime data
+*.zip
+*.7z
+*.sqlite
+*.sqlite3
+*.db
