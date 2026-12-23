@@ -20,7 +20,33 @@ add_executable(SmartStock
     src/database/DatabaseManager.cpp
     src/database/MigrationManager.cpp
     src/models/Role.cpp
+    src/models/User.cpp
+    src/models/Category.cpp
+    src/models/Product.cpp
+    src/models/Supplier.cpp
+    src/models/Customer.cpp
+    src/models/Purchase.cpp
+    src/models/PurchaseItem.cpp
+    src/models/Sale.cpp
+    src/models/SaleItem.cpp
+    src/models/Payment.cpp
+    src/models/Refund.cpp
+    src/models/SalesReturn.cpp
+    src/models/SalesReturnItem.cpp
+    src/models/PurchaseReturn.cpp
+    src/models/PurchaseReturnItem.cpp
     src/repositories/RoleRepository.cpp
+    src/repositories/UserRepository.cpp
+    src/repositories/CategoryRepository.cpp
+    src/repositories/ProductRepository.cpp
+    src/repositories/SupplierRepository.cpp
+    src/repositories/CustomerRepository.cpp
+    src/repositories/PurchaseRepository.cpp
+    src/repositories/SalesRepository.cpp
+    src/repositories/PaymentRepository.cpp
+    src/repositories/RefundRepository.cpp
+    src/repositories/SalesReturnRepository.cpp
+    src/repositories/PurchaseReturnRepository.cpp
     src/database/migrations/RolesAndUsersMigration.cpp
     src/database/migrations/CategoriesAndProductsMigration.cpp
     src/database/migrations/SuppliersAndCustomersMigration.cpp

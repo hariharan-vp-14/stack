@@ -1,0 +1,6 @@
+#include "smartstock/models/PurchaseReturnItem.h"
+#include <utility>
+namespace smartstock {
+PurchaseReturnItem::PurchaseReturnItem(int id,int purchaseReturnId,int purchaseItemId,int productId,int quantity,qlonglong unitCostMinor,int taxRateBasisPoints,qlonglong discountMinor,qlonglong lineTotalMinor,QString createdAt):m_id(id),m_purchaseReturnId(purchaseReturnId),m_purchaseItemId(purchaseItemId),m_productId(productId),m_quantity(quantity),m_taxRateBasisPoints(taxRateBasisPoints),m_unitCostMinor(unitCostMinor),m_discountMinor(discountMinor),m_lineTotalMinor(lineTotalMinor),m_createdAt(std::move(createdAt)){}
+int PurchaseReturnItem::id()const{return m_id;} int PurchaseReturnItem::purchaseReturnId()const{return m_purchaseReturnId;} int PurchaseReturnItem::purchaseItemId()const{return m_purchaseItemId;} int PurchaseReturnItem::productId()const{return m_productId;} int PurchaseReturnItem::quantity()const{return m_quantity;} qlonglong PurchaseReturnItem::unitCostMinor()const{return m_unitCostMinor;} int PurchaseReturnItem::taxRateBasisPoints()const{return m_taxRateBasisPoints;} qlonglong PurchaseReturnItem::discountMinor()const{return m_discountMinor;} qlonglong PurchaseReturnItem::lineTotalMinor()const{return m_lineTotalMinor;} const QString&PurchaseReturnItem::createdAt()const{return m_createdAt;}
+}

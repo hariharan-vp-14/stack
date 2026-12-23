@@ -1,0 +1,6 @@
+#include "smartstock/models/SalesReturnItem.h"
+#include <utility>
+namespace smartstock {
+SalesReturnItem::SalesReturnItem(int id,int salesReturnId,int saleItemId,int productId,int quantity,qlonglong unitSellingPriceMinor,int taxRateBasisPoints,qlonglong discountMinor,qlonglong lineTotalMinor,QString createdAt):m_id(id),m_salesReturnId(salesReturnId),m_saleItemId(saleItemId),m_productId(productId),m_quantity(quantity),m_taxRateBasisPoints(taxRateBasisPoints),m_unitSellingPriceMinor(unitSellingPriceMinor),m_discountMinor(discountMinor),m_lineTotalMinor(lineTotalMinor),m_createdAt(std::move(createdAt)){}
+int SalesReturnItem::id()const{return m_id;} int SalesReturnItem::salesReturnId()const{return m_salesReturnId;} int SalesReturnItem::saleItemId()const{return m_saleItemId;} int SalesReturnItem::productId()const{return m_productId;} int SalesReturnItem::quantity()const{return m_quantity;} qlonglong SalesReturnItem::unitSellingPriceMinor()const{return m_unitSellingPriceMinor;} int SalesReturnItem::taxRateBasisPoints()const{return m_taxRateBasisPoints;} qlonglong SalesReturnItem::discountMinor()const{return m_discountMinor;} qlonglong SalesReturnItem::lineTotalMinor()const{return m_lineTotalMinor;} const QString&SalesReturnItem::createdAt()const{return m_createdAt;}
+}
