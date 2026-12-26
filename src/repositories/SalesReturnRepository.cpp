@@ -132,6 +132,24 @@ RepositoryResult<void> SalesReturnRepository::updateSalesReturn(int id,const QSt
     if(ref.trimmed().isEmpty()||date.trimmed().isEmpty()||!validateStatus(status,error)||subtotal<0||tax<0||discount<0||total<0||discount>subtotal||total!=subtotal-discount+tax)
         return RepositoryResult<void>::failureResult(error.isEmpty()?QStringLiteral("Invalid sales return data."):error);
     QSqlDatabase d=QSqlDatabase::database(m_connectionName,false);if(!d.isValid()||!d.isOpen())return RepositoryResult<void>::failureResult("Sales return database connection is not open.");
+    QSqlQuery returnQuery(d);
+    returnQuery.prepare("SELECT sale_id FROM sales_returns WHERE id=:id");
+    returnQuery.bindValue(":id",id);
+    if(!returnQuery.exec()||!returnQuery.next())
+        return RepositoryResult<void>::failureResult("Sales return was not found.");
+    const int saleId=returnQuery.value(0).toInt();
+    if(customerId!=0){
+        QSqlQuery saleQuery(d);
+        saleQuery.prepare("SELECT customer_id FROM sales WHERE id=:id");
+        saleQuery.bindValue(":id",saleId);
+        if(!saleQuery.exec()||!saleQuery.next())
+            return RepositoryResult<void>::failureResult("The referenced sale does not exist.");
+        if(saleQuery.value(0).isNull() ||
+           saleQuery.value(0).toInt()!=customerId){
+            return RepositoryResult<void>::failureResult(
+                "Sales return customer does not match the original sale.");
+        }
+    }
     if(!d.transaction())return RepositoryResult<void>::failureResult("Failed to start sales return update transaction.");
     QSqlQuery q(d);q.prepare("UPDATE sales_returns SET reference_number=:ref,customer_id=:customer,return_date=:date,expires_at=:expires,status=:status,subtotal_minor=:subtotal,tax_minor=:tax,discount_minor=:discount,total_minor=:total,reason=:reason,notes=:notes,updated_at=:updated WHERE id=:id");
     q.bindValue(":ref",ref.trimmed());q.bindValue(":customer",customerId<=0?QVariant():QVariant(customerId));q.bindValue(":date",date.trimmed());q.bindValue(":expires",expires.trimmed().isEmpty()?QVariant():expires.trimmed());q.bindValue(":status",status.trimmed().toUpper());q.bindValue(":subtotal",subtotal);q.bindValue(":tax",tax);q.bindValue(":discount",discount);q.bindValue(":total",total);q.bindValue(":reason",reason.trimmed().isEmpty()?QVariant():reason.trimmed());q.bindValue(":notes",notes.trimmed().isEmpty()?QVariant():notes.trimmed());q.bindValue(":updated",QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));q.bindValue(":id",id);
@@ -160,8 +178,10 @@ RepositoryResult<void> SalesReturnRepository::updateSalesReturnItem(int itemId,i
 {
     if(itemId<=0||saleItemId<=0||quantity<=0||unitSellingPriceMinor<0||taxRate<0||taxRate>10000||discount<0||discount>quantity*unitSellingPriceMinor)return RepositoryResult<void>::failureResult("Invalid sales return item data.");
     QSqlDatabase d=QSqlDatabase::database(m_connectionName,false);
-    QSqlQuery si(d);si.prepare("SELECT product_id,unit_selling_price_minor FROM sale_items WHERE id=:id");si.bindValue(":id",saleItemId);if(!si.exec()||!si.next())return RepositoryResult<void>::failureResult("The referenced sale item does not exist.");if(si.value(1).toLongLong()!=unitSellingPriceMinor)return RepositoryResult<void>::failureResult("Sales return unit price does not match the original sale item.");
-    QSqlQuery x(d);x.prepare("SELECT sri.sales_return_id,sr.status,sr.tax_minor,sr.discount_minor FROM sales_return_items sri JOIN sales_returns sr ON sr.id=sri.sales_return_id WHERE sri.id=:id");x.bindValue(":id",itemId);if(!x.exec()||!x.next())return RepositoryResult<void>::failureResult("Sales return item was not found.");if(x.value(1).toString()!="DRAFT")return RepositoryResult<void>::failureResult("Sales return items can only be changed in DRAFT.");int returnId=x.value(0).toInt();qlonglong tax=x.value(2).toLongLong(),headerDiscount=x.value(3).toLongLong();
+    QSqlQuery si(d);si.prepare("SELECT product_id,unit_selling_price_minor,sale_id FROM sale_items WHERE id=:id");si.bindValue(":id",saleItemId);if(!si.exec()||!si.next())return RepositoryResult<void>::failureResult("The referenced sale item does not exist.");if(si.value(1).toLongLong()!=unitSellingPriceMinor)return RepositoryResult<void>::failureResult("Sales return unit price does not match the original sale item.");
+    QSqlQuery x(d);x.prepare("SELECT sri.sales_return_id,sr.status,sr.tax_minor,sr.discount_minor,sr.sale_id FROM sales_return_items sri JOIN sales_returns sr ON sr.id=sri.sales_return_id WHERE sri.id=:id");x.bindValue(":id",itemId);if(!x.exec()||!x.next())return RepositoryResult<void>::failureResult("Sales return item was not found.");if(x.value(1).toString()!="DRAFT")return RepositoryResult<void>::failureResult("Sales return items can only be changed in DRAFT.");
+    if(si.value(2).toInt()!=x.value(4).toInt())return RepositoryResult<void>::failureResult("Sales return item does not match the original sale.");
+    int returnId=x.value(0).toInt();qlonglong tax=x.value(2).toLongLong(),headerDiscount=x.value(3).toLongLong();
     if(!d.transaction())return RepositoryResult<void>::failureResult("Failed to start sales return item update transaction.");
     QSqlQuery u(d);u.prepare("UPDATE sales_return_items SET sale_item_id=:saleitem,product_id=:product,quantity=:quantity,unit_selling_price_minor=:unit,tax_rate_basis_points=:tax,discount_minor=:discount,line_total_minor=:line WHERE id=:id");u.bindValue(":saleitem",saleItemId);u.bindValue(":product",si.value(0).toInt());u.bindValue(":quantity",quantity);u.bindValue(":unit",unitSellingPriceMinor);u.bindValue(":tax",taxRate);u.bindValue(":discount",discount);u.bindValue(":line",quantity*unitSellingPriceMinor-discount);u.bindValue(":id",itemId);
     if(!u.exec())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to update sales return item: "+u.lastError().text()));
