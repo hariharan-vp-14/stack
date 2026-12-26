@@ -1,4 +1,10 @@
 #include <QApplication>
+#include <QEventLoop>
+#include "smartstock/services/AuthenticationService.h"
+#include "smartstock/services/AuthorizationService.h"
+#include "smartstock/ui/LoginDialog.h"
+#include "smartstock/ui/MainWindow.h"
+#include "smartstock/repositories/RoleRepository.h"
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QDir>
@@ -20,6 +26,8 @@
 #include "smartstock/database/migrations/InventoryMovementsMigration.h"
 #include "smartstock/database/migrations/AuditLogsAndApplicationSettingsMigration.h"
 #include "smartstock/database/migrations/InventoryIntegrityMigration.h"
+#include "smartstock/database/migrations/ApplicationSettingsValidationMigration.h"
+#include "smartstock/database/migrations/CreditQuantityIntegrityMigration.h"
 
 int main(int argc, char *argv[])
 {
@@ -107,7 +115,9 @@ int main(int argc, char *argv[])
         smartstock::InvoicesAndCreditNotesMigration::migration(),
         smartstock::InventoryMovementsMigration::migration(),
         smartstock::AuditLogsAndApplicationSettingsMigration::migration(),
-        smartstock::InventoryIntegrityMigration::migration()
+        smartstock::InventoryIntegrityMigration::migration(),
+        smartstock::ApplicationSettingsValidationMigration::migration(),
+        smartstock::CreditQuantityIntegrityMigration::migration()
     };
     if (!migrationManager.applyMigrations(migrations)) {
         QMessageBox::critical(
@@ -117,19 +127,29 @@ int main(int argc, char *argv[])
         return 1;
     }
 
-    QMainWindow window;
-    window.setWindowTitle(QStringLiteral("SmartStock - Inventory & Sales Management"));
-    window.resize(960, 600);
-
-    QLabel *status = new QLabel(
-        QStringLiteral("SmartStock Phase 1\nQt Desktop Environment Ready"),
-        &window);
-    status->setAlignment(Qt::AlignCenter);
-    status->setStyleSheet(
-        QStringLiteral("font-size: 28px; color: #1f2937; background: #f8fafc;"));
-
-    window.setCentralWidget(status);
-    window.show();
-
-    return application.exec();
+    application.setQuitOnLastWindowClosed(false);
+    smartstock::AuthenticationService auth;
+    smartstock::AuthorizationService authorization;
+    for (;;) {
+        const auto setup = auth.needsAdministrator();
+        if (!setup.success) {
+            QMessageBox::critical(nullptr, QStringLiteral("SmartStock"), setup.error);
+            return 1;
+        }
+        smartstock::LoginDialog login(setup.value, authorization);
+        if (login.exec() != QDialog::Accepted) return 0;
+        const auto user = login.signedInUser();
+        const auto established = authorization.establishSession(user);
+        if (!established.success) {
+            QMessageBox::critical(nullptr, QStringLiteral("SmartStock"), established.error);
+            return 1;
+        }
+        smartstock::MainWindow window(established.value, authorization);
+        QEventLoop session;
+        QObject::connect(&application, &QApplication::lastWindowClosed, &session, &QEventLoop::quit);
+        window.show();
+        session.exec();
+        authorization.clearSession();
+        if (!window.signedOut()) return 0;
+    }
 }

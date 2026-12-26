@@ -1,3 +1,4 @@
+#include "smartstock/database/RepositorySavepoint.h"
 #include "smartstock/repositories/RefundRepository.h"
 
 #include <QVariant>
@@ -93,7 +94,7 @@ RepositoryResult<int> RefundRepository::createRefund(
             QStringLiteral("The referenced user does not exist."));
     }
 
-    if (!database.transaction()) {
+    if (!beginRepositorySavepoint(database)) {
         return RepositoryResult<int>::failureResult(
             QStringLiteral("Failed to start refund transaction."));
     }
@@ -130,7 +131,7 @@ RepositoryResult<int> RefundRepository::createRefund(
         return RepositoryResult<int>::failureResult(
             rollbackFailure(database, operationError));
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         return RepositoryResult<int>::failureResult(
             rollbackFailure(database,
                 QStringLiteral("Failed to commit refund transaction.")));
@@ -318,7 +319,7 @@ RepositoryResult<void> RefundRepository::updateRefund(
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Refund requires a completed payment."));
     }
-    if (!database.transaction()) {
+    if (!beginRepositorySavepoint(database)) {
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Failed to start refund update transaction."));
     }
@@ -366,7 +367,7 @@ RepositoryResult<void> RefundRepository::updateRefund(
             rollbackFailure(database,
                 QStringLiteral("Refund was not found.")));
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         return RepositoryResult<void>::failureResult(
             rollbackFailure(database,
                 QStringLiteral("Failed to commit refund update transaction.")));
@@ -429,9 +430,10 @@ QString RefundRepository::rollbackFailure(
     QSqlDatabase& database,
     const QString& operationError) const
 {
-    if (!database.rollback()) {
+    QString rollbackError;
+    if (!rollbackRepositorySavepoint(database, rollbackError)) {
         return QStringLiteral("%1 Rollback failed: %2")
-            .arg(operationError, database.lastError().text());
+            .arg(operationError, rollbackError);
     }
     return operationError;
 }

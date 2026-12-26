@@ -1,0 +1,6 @@
+#include "smartstock/models/InvoiceItem.h"
+#include <utility>
+namespace smartstock {
+InvoiceItem::InvoiceItem(int id,int invoiceId,int saleItemId,int productId,QString productDescription,int quantity,qlonglong unitSellingPriceMinor,int taxRateBasisPoints,qlonglong discountMinor,qlonglong lineTotalMinor,QString createdAt):m_id(id),m_invoiceId(invoiceId),m_saleItemId(saleItemId),m_productId(productId),m_quantity(quantity),m_taxRateBasisPoints(taxRateBasisPoints),m_productDescription(std::move(productDescription)),m_createdAt(std::move(createdAt)),m_unitSellingPriceMinor(unitSellingPriceMinor),m_discountMinor(discountMinor),m_lineTotalMinor(lineTotalMinor){}
+int InvoiceItem::id()const{return m_id;} int InvoiceItem::invoiceId()const{return m_invoiceId;} int InvoiceItem::saleItemId()const{return m_saleItemId;} int InvoiceItem::productId()const{return m_productId;} const QString&InvoiceItem::productDescription()const{return m_productDescription;} int InvoiceItem::quantity()const{return m_quantity;} qlonglong InvoiceItem::unitSellingPriceMinor()const{return m_unitSellingPriceMinor;} int InvoiceItem::taxRateBasisPoints()const{return m_taxRateBasisPoints;} qlonglong InvoiceItem::discountMinor()const{return m_discountMinor;} qlonglong InvoiceItem::lineTotalMinor()const{return m_lineTotalMinor;} const QString&InvoiceItem::createdAt()const{return m_createdAt;}
+}

@@ -1,0 +1,2602 @@
+#include "smartstock/database/DatabaseManager.h"
+#include "smartstock/database/MigrationManager.h"
+#include "smartstock/database/migrations/RolesAndUsersMigration.h"
+#include "smartstock/database/migrations/CategoriesAndProductsMigration.h"
+#include "smartstock/database/migrations/SuppliersAndCustomersMigration.h"
+#include "smartstock/database/migrations/PurchasesAndPurchaseItemsMigration.h"
+#include "smartstock/database/migrations/SalesAndSaleItemsMigration.h"
+#include "smartstock/database/migrations/PaymentsAndRefundsMigration.h"
+#include "smartstock/database/migrations/SalesAndPurchaseReturnsMigration.h"
+#include "smartstock/database/migrations/InvoicesAndCreditNotesMigration.h"
+#include "smartstock/database/migrations/InventoryMovementsMigration.h"
+#include "smartstock/database/migrations/AuditLogsAndApplicationSettingsMigration.h"
+#include "smartstock/database/migrations/InventoryIntegrityMigration.h"
+#include "smartstock/database/migrations/ApplicationSettingsValidationMigration.h"
+#include "smartstock/database/migrations/CreditQuantityIntegrityMigration.h"
+#include "smartstock/repositories/RoleRepository.h"
+#include "smartstock/repositories/UserRepository.h"
+#include "smartstock/repositories/CategoryRepository.h"
+#include "smartstock/repositories/ProductRepository.h"
+#include "smartstock/repositories/SupplierRepository.h"
+#include "smartstock/repositories/CustomerRepository.h"
+#include "smartstock/services/TradeService.h"
+#include "smartstock/services/DocumentService.h"
+#include "smartstock/services/ReturnService.h"
+#include "smartstock/repositories/InvoiceRepository.h"
+#include "smartstock/repositories/CreditNoteRepository.h"
+#include "smartstock/repositories/PaymentRepository.h"
+#include "smartstock/repositories/RefundRepository.h"
+#include "smartstock/repositories/SalesRepository.h"
+#include "smartstock/repositories/PurchaseRepository.h"
+#include "smartstock/repositories/SalesReturnRepository.h"
+#include "smartstock/repositories/PurchaseReturnRepository.h"
+#include "smartstock/repositories/AuditRepository.h"
+#include "smartstock/repositories/InventoryRepository.h"
+#include "smartstock/repositories/AuditLogRepository.h"
+#include "smartstock/services/AuthorizationService.h"
+#include "smartstock/services/AuthenticationService.h"
+#include "smartstock/services/InventoryService.h"
+#include "smartstock/services/CatalogService.h"
+#include "smartstock/services/PartyService.h"
+#include "smartstock/services/AccountService.h"
+#include "smartstock/services/ApplicationSettingsService.h"
+#include "smartstock/services/AuditService.h"
+
+#include <QCoreApplication>
+#include <QFileInfo>
+#include <QSqlDatabase>
+#include <QSqlQuery>
+#include <QTemporaryDir>
+#include <cstdio>
+#include <memory>
+#include <algorithm>
+#include <vector>
+
+using namespace smartstock;
+
+namespace {
+
+int passed = 0;
+int failed = 0;
+
+void check(bool condition, const QString& label)
+{
+    if (condition) {
+        ++passed;
+    } else {
+        ++failed;
+        std::fprintf(stderr, "FAIL %s\n", qPrintable(label));
+    }
+}
+
+std::vector<Migration> integrationMigrations()
+{
+    return {
+        RolesAndUsersMigration::migration(),
+        CategoriesAndProductsMigration::migration(),
+        SuppliersAndCustomersMigration::migration(),
+        PurchasesAndPurchaseItemsMigration::migration(),
+        SalesAndSaleItemsMigration::migration(),
+        PaymentsAndRefundsMigration::migration(),
+        SalesAndPurchaseReturnsMigration::migration(),
+        InvoicesAndCreditNotesMigration::migration(),
+        InventoryMovementsMigration::migration(),
+        AuditLogsAndApplicationSettingsMigration::migration(),
+        InventoryIntegrityMigration::migration(),
+        ApplicationSettingsValidationMigration::migration(),
+        CreditQuantityIntegrityMigration::migration()
+    };
+}
+
+int scalar(const QString& sql)
+{
+    QSqlQuery query(
+        QSqlDatabase::database(QStringLiteral("smartstock"), false));
+    if (!query.exec(sql) || !query.next()) {
+        return -1;
+    }
+    return query.value(0).toInt();
+}
+
+bool tableExists(const QString& tableName)
+{
+    QSqlQuery query(
+        QSqlDatabase::database(QStringLiteral("smartstock"), false));
+    query.prepare(QStringLiteral(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type='table' AND name=:name LIMIT 1;"));
+    query.bindValue(QStringLiteral(":name"), tableName);
+    return query.exec() && query.next();
+}
+
+class RepositoryIntegrationFixture
+{
+public:
+    RepositoryIntegrationFixture()
+        : m_tempDirectory(),
+          m_database(
+              QStringLiteral("smartstock"),
+              m_tempDirectory.isValid()
+                  ? m_tempDirectory.filePath(QStringLiteral("integration.db"))
+                  : QStringLiteral("integration.db"))
+    {
+    }
+
+    bool initialize()
+    {
+        if (!m_tempDirectory.isValid()) {
+            m_error = QStringLiteral("Unable to create temporary directory.");
+            return false;
+        }
+        if (!m_database.open()) {
+            m_error = m_database.lastError();
+            return false;
+        }
+
+        m_migrations = std::make_unique<MigrationManager>(
+            QStringLiteral("smartstock"));
+        if (!m_migrations->initialize()) {
+            m_error = m_migrations->lastError();
+            return false;
+        }
+        if (!m_migrations->applyMigrations(integrationMigrations())) {
+            m_error = m_migrations->lastError();
+            return false;
+        }
+        return true;
+    }
+
+    ~RepositoryIntegrationFixture()
+    {
+        m_migrations.reset();
+        m_database.close();
+        m_tempDirectory.remove();
+    }
+
+    [[nodiscard]] bool isValid() const
+    {
+        return m_tempDirectory.isValid() &&
+               m_database.isOpen();
+    }
+
+    [[nodiscard]] QString databasePath() const
+    {
+        return m_database.databasePath();
+    }
+
+    [[nodiscard]] QString error() const
+    {
+        return m_error;
+    }
+
+    [[nodiscard]] QSqlDatabase connection() const
+    {
+        return QSqlDatabase::database(
+            QStringLiteral("smartstock"), false);
+    }
+
+    [[nodiscard]] MigrationManager& migrations()
+    {
+        return *m_migrations;
+    }
+
+private:
+    QTemporaryDir m_tempDirectory;
+    DatabaseManager m_database;
+    std::unique_ptr<MigrationManager> m_migrations;
+    QString m_error;
+};
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    QCoreApplication app(argc, argv);
+
+    QString completedDatabasePath;
+
+    {
+        RepositoryIntegrationFixture fixture;
+        check(fixture.initialize(), QStringLiteral("fixture initialization"));
+        if (!fixture.isValid()) {
+            check(false, fixture.error());
+            std::fprintf(
+                stdout,
+                "Checks passed: %d, failed: %d\n",
+                passed,
+                failed);
+            return failed == 0 ? 0 : 1;
+        }
+
+        completedDatabasePath = fixture.databasePath();
+        check(QFileInfo(completedDatabasePath).isFile(),
+              QStringLiteral("temporary database file creation"));
+        check(fixture.connection().isOpen(),
+              QStringLiteral("database connection open"));
+
+        QSqlQuery pragma(fixture.connection());
+        check(pragma.exec(QStringLiteral("PRAGMA foreign_keys = ON;")),
+              QStringLiteral("foreign key pragma execution"));
+        check(pragma.exec(QStringLiteral("PRAGMA foreign_keys;")) &&
+                  pragma.next() &&
+                  pragma.value(0).toInt() == 1,
+              QStringLiteral("foreign key enforcement enabled"));
+
+        check(fixture.migrations().currentVersion() == 13,
+              QStringLiteral("current migration version 12"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM schema_migrations")) == 13,
+              QStringLiteral("all 12 migrations recorded"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM schema_migrations "
+                  "WHERE version=12 "
+                  "AND name='harden_application_settings_integer_validation'")) == 1,
+              QStringLiteral("migration 12 name and version"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM schema_migrations "
+                  "WHERE version=13 "
+                  "AND name='harden_credit_note_quantity_integrity'")) == 1,
+              QStringLiteral("migration 13 name and version"));
+
+        check(tableExists(QStringLiteral("roles")),
+              QStringLiteral("roles table available"));
+        check(tableExists(QStringLiteral("users")),
+              QStringLiteral("users table available"));
+        check(tableExists(QStringLiteral("products")),
+              QStringLiteral("products table available"));
+        check(tableExists(QStringLiteral("purchases")),
+              QStringLiteral("purchases table available"));
+        check(tableExists(QStringLiteral("sales")),
+              QStringLiteral("sales table available"));
+        check(tableExists(QStringLiteral("payments")),
+              QStringLiteral("payments table available"));
+        check(tableExists(QStringLiteral("refunds")),
+              QStringLiteral("refunds table available"));
+        check(tableExists(QStringLiteral("sales_returns")),
+              QStringLiteral("sales_returns table available"));
+        check(tableExists(QStringLiteral("purchase_returns")),
+              QStringLiteral("purchase_returns table available"));
+        check(tableExists(QStringLiteral("invoices")),
+              QStringLiteral("invoices table available"));
+        check(tableExists(QStringLiteral("credit_notes")),
+              QStringLiteral("credit_notes table available"));
+        check(tableExists(QStringLiteral("inventory_movements")),
+              QStringLiteral("inventory_movements table available"));
+        check(tableExists(QStringLiteral("audit_logs")),
+              QStringLiteral("audit_logs table available"));
+        check(tableExists(QStringLiteral("application_settings")),
+              QStringLiteral("application_settings table available"));
+
+        QSqlQuery insertSetting(fixture.connection());
+        check(insertSetting.exec(QStringLiteral(
+                  "INSERT INTO application_settings("
+                  "key, value, value_type, description"
+                  ") VALUES("
+                  "'task30.replay.check', '42', 'INTEGER', "
+                  "'Migration replay preservation check');")),
+              QStringLiteral("setting seed for migration replay"));
+
+        QSqlQuery insertAudit(fixture.connection());
+        check(insertAudit.exec(QStringLiteral(
+                  "INSERT INTO audit_logs("
+                  "user_id, action, entity_type, entity_id, details"
+                  ") VALUES("
+                  "NULL, 'TASK30_REPLAY', 'TEST', 0, "
+                  "'Migration replay preservation check');")),
+              QStringLiteral("audit seed for migration replay"));
+
+        const int settingCountBefore =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM application_settings "
+                "WHERE key='task30.replay.check';"));
+        const int settingsAuditCountBefore =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM audit_logs "
+                "WHERE action='TASK30_REPLAY';"));
+
+        check(fixture.migrations().applyMigrations(
+                  integrationMigrations()),
+              QStringLiteral("migration replay without failure"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM schema_migrations")) == 13,
+              QStringLiteral("migration replay remains at 12 records"));
+        check(settingCountBefore ==
+                  scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM application_settings "
+                      "WHERE key='task30.replay.check';")),
+              QStringLiteral("migration replay preserves settings"));
+        check(settingsAuditCountBefore ==
+                  scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM audit_logs "
+                      "WHERE action='TASK30_REPLAY';")),
+              QStringLiteral("migration replay preserves audit records"));
+        check(scalar(QStringLiteral(
+                  "SELECT value FROM application_settings "
+                  "WHERE key='task30.replay.check';")) == 42,
+              QStringLiteral("migration replay preserves setting value"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM audit_logs "
+                  "WHERE action='TASK30_REPLAY' "
+                  "AND entity_type='TEST';")) == 1,
+              QStringLiteral("migration replay preserves audit value"));
+
+        check(fixture.migrations().pendingMigrations(
+                  integrationMigrations()).empty(),
+              QStringLiteral("no pending migrations after replay"));
+
+        AuthorizationService accountAuthorization;
+        AccountService accountService(accountAuthorization);
+        const auto firstAdministrator =
+            accountService.createFirstAdministrator(
+                QStringLiteral("Task31.4 First Administrator"),
+                QStringLiteral("task31.4.first@example.com"),
+                QStringLiteral("A task31.4 first password"));
+        check(firstAdministrator.success,
+              QStringLiteral("first administrator bootstrap"));
+        check(!accountService.createFirstAdministrator(
+                  QStringLiteral("Task31.4 Second Administrator"),
+                  QStringLiteral("task31.4.second@example.com"),
+                  QStringLiteral("A task31.4 second password")).success,
+              QStringLiteral("second administrator bootstrap rejected"));
+
+        AuthenticationService accountAuthentication;
+        const auto firstAdministratorLogin =
+            accountAuthentication.authenticate(
+                QStringLiteral("task31.4.first@example.com"),
+                QStringLiteral("A task31.4 first password"));
+        check(firstAdministrator.success &&
+                  firstAdministratorLogin.success &&
+                  accountAuthorization.establishSession(
+                      firstAdministratorLogin.value).success &&
+                  accountAuthorization.requireAdministrator().success,
+              QStringLiteral("first administrator login and session"));
+
+        RoleRepository roles;
+
+        const auto adminRole = roles.findByName(
+            QStringLiteral("ADMIN"));
+        check(adminRole.success,
+              QStringLiteral("role admin retrieval"));
+        const auto employeeRole = roles.findByName(
+            QStringLiteral("EMPLOYEE"));
+        check(employeeRole.success,
+              QStringLiteral("role employee retrieval"));
+        check(adminRole.success &&
+                  adminRole.value.name() == QStringLiteral("ADMIN"),
+              QStringLiteral("role persisted name"));
+        check(roles.findById(-1).success == false,
+              QStringLiteral("role negative ID rejected"));
+        check(roles.findById(999999).success == false,
+              QStringLiteral("role missing ID rejected"));
+        check(!roles.createRole(
+                  QStringLiteral(""),
+                  QStringLiteral("Invalid role")).success,
+              QStringLiteral("role empty name rejected"));
+        check(!roles.createRole(
+                  QStringLiteral("MANAGER"),
+                  QStringLiteral("Unsupported role")).success,
+              QStringLiteral("role unsupported name rejected"));
+        check(!roles.createRole(
+                  QStringLiteral("ADMIN"),
+                  QStringLiteral("Duplicate role")).success,
+              QStringLiteral("role duplicate rejected"));
+        check(roles.exists(adminRole.value.id()).success &&
+                  roles.exists(adminRole.value.id()).value,
+              QStringLiteral("role exists check"));
+        check(roles.updateRole(
+                  adminRole.value.id(),
+                  QStringLiteral("ADMIN"),
+                  QStringLiteral("Task 30.2 updated description")).success,
+              QStringLiteral("protected role description update"));
+        check(roles.findById(adminRole.value.id()).success &&
+                  roles.findById(adminRole.value.id()).value.description() ==
+                      QStringLiteral("Task 30.2 updated description"),
+              QStringLiteral("role update persistence"));
+        check(!roles.updateRole(
+                  employeeRole.value.id(),
+                  QStringLiteral("MANAGER"),
+                  QStringLiteral("Invalid rename")).success,
+              QStringLiteral("protected role rename rejected"));
+        check(!roles.deleteRole(adminRole.value.id()).success,
+              QStringLiteral("protected role deletion rejected"));
+        check(roles.findAll().success &&
+                  roles.findAll().value.size() == 2,
+              QStringLiteral("role list contains system roles"));
+
+        AccountService accountServiceForAdmin(accountAuthorization);
+        const auto accountEmployee =
+            accountServiceForAdmin.createEmployee(
+                QStringLiteral("Task31.4 Employee"),
+                QStringLiteral("task31.4.employee@example.com"),
+                QStringLiteral("A task31.4 employee password"),
+                true);
+        check(accountEmployee.success,
+              QStringLiteral("account service employee creation"));
+        const auto accountEmployeeRecord =
+            UserRepository().findById(accountEmployee.value);
+        check(accountEmployee.success &&
+                  accountEmployeeRecord.success &&
+                  accountEmployeeRecord.value.roleId() ==
+                      employeeRole.value.id(),
+              QStringLiteral("account employee role assignment"));
+
+        const auto accountAdmin =
+            accountServiceForAdmin.createAdministrator(
+                QStringLiteral("Task31.4 Administrator"),
+                QStringLiteral("task31.4.administrator@example.com"),
+                QStringLiteral("A task31.4 administrator password"),
+                true);
+        check(accountAdmin.success,
+              QStringLiteral("account service administrator creation"));
+        const auto accountAdminRecord =
+            UserRepository().findById(accountAdmin.value);
+        check(accountAdmin.success &&
+                  accountAdminRecord.success &&
+                  accountAdminRecord.value.roleId() ==
+                      adminRole.value.id(),
+              QStringLiteral("account administrator role assignment"));
+
+        check(accountServiceForAdmin.updateAccount(
+                  accountEmployee.value,
+                  QStringLiteral("Task31.4 Updated Employee"),
+                  QStringLiteral("task31.4.updated.employee@example.com"),
+                  employeeRole.value.id(),
+                  true).success,
+              QStringLiteral("account service employee update"));
+        const auto updatedAccountEmployee =
+            UserRepository().findById(accountEmployee.value);
+        check(updatedAccountEmployee.success &&
+                  updatedAccountEmployee.value.fullName() ==
+                      QStringLiteral("Task31.4 Updated Employee"),
+              QStringLiteral("account service employee update persistence"));
+
+        check(!accountServiceForAdmin.updateAccount(
+                  firstAdministrator.value.id(),
+                  QStringLiteral("Task31.4 Changed First Admin"),
+                  QStringLiteral("task31.4.first@example.com"),
+                  employeeRole.value.id(),
+                  true).success,
+              QStringLiteral("signed-in administrator role change rejected"));
+
+        check(accountServiceForAdmin.resetPassword(
+                  accountEmployee.value,
+                  QStringLiteral("A task31.4 reset password")).success,
+              QStringLiteral("account service password reset"));
+        check(!accountServiceForAdmin.resetPassword(
+                  accountEmployee.value,
+                  QStringLiteral("short")).success,
+              QStringLiteral("account service invalid password reset rejected"));
+        const auto resetLogin =
+            accountAuthentication.authenticate(
+                QStringLiteral("task31.4.updated.employee@example.com"),
+                QStringLiteral("A task31.4 reset password"));
+        check(resetLogin.success,
+              QStringLiteral("account service reset password login"));
+
+        accountAuthorization.clearSession();
+        check(!accountServiceForAdmin.createEmployee(
+                  QStringLiteral("Task31.4 Unauthorized Employee"),
+                  QStringLiteral("task31.4.unauthorized@example.com"),
+                  QStringLiteral("A task31.4 unauthorized password"),
+                  true).success,
+              QStringLiteral("account unauthenticated employee creation denied"));
+
+        AuthorizationService authorization;
+        check(!authorization.hasSession(),
+              QStringLiteral("authorization no session initially"));
+        check(!authorization.currentActor().success,
+              QStringLiteral("authorization missing actor rejected"));
+        check(!authorization.requireAuthenticated().success,
+              QStringLiteral("authorization unauthenticated operation rejected"));
+        check(!authorization.requireAdministrator().success,
+              QStringLiteral("authorization unauthenticated admin operation rejected"));
+        check(!authorization.establishSession(User()).success,
+              QStringLiteral("authorization invalid actor ID rejected"));
+
+        UserRepository authorizationUsers;
+        const auto employeeActor = authorizationUsers.createUser(
+            QStringLiteral("Task31.1 Employee"),
+            QStringLiteral("task31.employee@example.com"),
+            QStringLiteral("authorization-hash"),
+            QStringLiteral("authorization-salt"),
+            employeeRole.value.id(),
+            true);
+        check(employeeActor.success,
+              QStringLiteral("authorization employee actor creation"));
+        const auto employeeUser =
+            authorizationUsers.findById(employeeActor.value);
+        check(employeeUser.success &&
+                  authorization.establishSession(employeeUser.value).success,
+              QStringLiteral("authorization employee session establishment"));
+        check(authorization.hasSession(),
+              QStringLiteral("authorization employee session active"));
+        check(authorization.requireAuthenticated().success,
+              QStringLiteral("authorization employee authenticated operation"));
+        const auto employeeRoleCheck = authorization.isEmployee();
+        check(employeeRoleCheck.success && employeeRoleCheck.value,
+              QStringLiteral("authorization employee role recognition"));
+        const auto employeeAdminCheck = authorization.isAdministrator();
+        check(employeeAdminCheck.success && !employeeAdminCheck.value,
+              QStringLiteral("authorization employee admin denial"));
+        check(!authorization.requireAdministrator().success,
+              QStringLiteral("authorization employee protected operation denied"));
+
+        const auto adminActor = authorizationUsers.createUser(
+            QStringLiteral("Task31.1 Administrator"),
+            QStringLiteral("task31.admin@example.com"),
+            QStringLiteral("authorization-hash"),
+            QStringLiteral("authorization-salt"),
+            adminRole.value.id(),
+            true);
+        check(adminActor.success,
+              QStringLiteral("authorization administrator actor creation"));
+        const auto adminUser =
+            authorizationUsers.findById(adminActor.value);
+        check(adminUser.success &&
+                  authorization.establishSession(adminUser.value).success,
+              QStringLiteral("authorization account switching administrator session"));
+        check(authorization.isAdministrator().success &&
+                  authorization.isAdministrator().value,
+              QStringLiteral("authorization administrator role recognition"));
+        check(authorization.requireAdministrator().success,
+              QStringLiteral("authorization administrator protected operation"));
+        check(!authorization.isEmployee().value,
+              QStringLiteral("authorization administrator employee denial"));
+
+        authorization.clearSession();
+        check(!authorization.hasSession(),
+              QStringLiteral("authorization repeated logout clears session"));
+        authorization.clearSession();
+        check(!authorization.hasSession(),
+              QStringLiteral("authorization repeated logout remains clear"));
+
+        check(authorization.establishSession(adminUser.value).success,
+              QStringLiteral("authorization session reestablishment"));
+        check(authorizationUsers.updateUser(
+                  adminActor.value,
+                  QStringLiteral("Task31.1 Deactivated Administrator"),
+                  QStringLiteral("task31.admin@example.com"),
+                  adminRole.value.id(),
+                  false).success,
+              QStringLiteral("authorization stale actor deactivation"));
+        check(!authorization.currentActor().success,
+              QStringLiteral("authorization inactive stale actor rejected"));
+        check(!authorization.requireAdministrator().success,
+              QStringLiteral("authorization inactive actor admin denied"));
+        check(!authorization.hasSession(),
+              QStringLiteral("authorization stale inactive session rejected"));
+
+        check(authorizationUsers.updateUser(
+                  adminActor.value,
+                  QStringLiteral("Task31.1 Administrator"),
+                  QStringLiteral("task31.admin@example.com"),
+                  adminRole.value.id(),
+                  true).success,
+              QStringLiteral("authorization actor reactivation"));
+
+        check(!authorization.establishSession(
+                  User(999999,
+                       QStringLiteral("Missing"),
+                       QStringLiteral("missing@example.com"),
+                       adminRole.value.id(),
+                       true,
+                       QStringLiteral(""),
+                       QStringLiteral(""),
+                       QStringLiteral(""))).success,
+              QStringLiteral("authorization missing actor rejected"));
+
+        AuthenticationService authentication;
+        check(!authentication.authenticate(
+                  QStringLiteral("task31.admin@example.com"),
+                  QStringLiteral("wrong-password")).success,
+              QStringLiteral("authentication failed login rejected"));
+        authorization.clearSession();
+        check(!authorization.hasSession(),
+              QStringLiteral("authentication failed login clears session"));
+
+        const auto successfulLogin = authentication.authenticate(
+            QStringLiteral("task31.admin@example.com"),
+            QStringLiteral("wrong-password"));
+        (void)successfulLogin;
+        const auto passwordReset = authentication.resetPassword(
+            adminActor.value,
+            QStringLiteral("A task31 valid password"));
+        check(passwordReset.success,
+              QStringLiteral("authentication integration password setup"));
+        const auto validLogin = authentication.authenticate(
+            QStringLiteral("task31.admin@example.com"),
+            QStringLiteral("A task31 valid password"));
+        check(validLogin.success &&
+                  authorization.establishSession(validLogin.value).success &&
+                  authorization.isAdministrator().success &&
+                  authorization.isAdministrator().value,
+              QStringLiteral("authentication successful login establishes admin session"));
+
+        authorization.clearSession();
+        check(!authorization.hasSession(),
+              QStringLiteral("authentication logout clears session"));
+
+        check(authorizationUsers.deleteUser(employeeActor.value).success &&
+                  authorizationUsers.deleteUser(adminActor.value).success,
+              QStringLiteral("authorization test actor cleanup"));
+
+        UserRepository users;
+
+        check(!users.createUser(
+                  QStringLiteral(""),
+                  QStringLiteral("invalid@example.com"),
+                  QStringLiteral("hash"),
+                  QStringLiteral("salt"),
+                  adminRole.value.id()).success,
+              QStringLiteral("user empty name rejected"));
+        check(!users.createUser(
+                  QStringLiteral("Invalid Email"),
+                  QStringLiteral("not-an-email"),
+                  QStringLiteral("hash"),
+                  QStringLiteral("salt"),
+                  adminRole.value.id()).success,
+              QStringLiteral("user invalid email rejected"));
+        check(!users.createUser(
+                  QStringLiteral("Missing Hash"),
+                  QStringLiteral("missing.hash@example.com"),
+                  QStringLiteral(""),
+                  QStringLiteral("salt"),
+                  adminRole.value.id()).success,
+              QStringLiteral("user empty password hash rejected"));
+        check(!users.createUser(
+                  QStringLiteral("Missing Salt"),
+                  QStringLiteral("missing.salt@example.com"),
+                  QStringLiteral("hash"),
+                  QStringLiteral(""),
+                  adminRole.value.id()).success,
+              QStringLiteral("user empty password salt rejected"));
+        check(!users.createUser(
+                  QStringLiteral("Bad Role"),
+                  QStringLiteral("bad.role@example.com"),
+                  QStringLiteral("hash"),
+                  QStringLiteral("salt"),
+                  999999).success,
+              QStringLiteral("user invalid foreign key rejected"));
+
+        const auto userCreate = users.createUser(
+            QStringLiteral("Task30.2 User"),
+            QStringLiteral("TASK30.2.USER@example.com"),
+            QStringLiteral("test-hash"),
+            QStringLiteral("test-salt"),
+            employeeRole.value.id(),
+            true);
+        check(userCreate.success,
+              QStringLiteral("user creation"));
+        const int userId = userCreate.value;
+        const auto userById = users.findById(userId);
+        check(userById.success &&
+                  userById.value.fullName() == QStringLiteral("Task30.2 User") &&
+                  userById.value.email() == QStringLiteral("task30.2.user@example.com"),
+              QStringLiteral("user ID retrieval and persistence"));
+        const auto userByEmail = users.findByEmail(
+            QStringLiteral("TASK30.2.USER@example.com"));
+        check(userByEmail.success &&
+                  userByEmail.value.id() == userId,
+              QStringLiteral("user case-insensitive email retrieval"));
+        check(users.findByRoleId(employeeRole.value.id()).success &&
+                  users.findByRoleId(employeeRole.value.id()).value.size() >= 1,
+              QStringLiteral("user role lookup"));
+        check(users.emailExists(
+                  QStringLiteral("task30.2.user@example.com")).success &&
+                  users.emailExists(
+                      QStringLiteral("task30.2.user@example.com")).value,
+              QStringLiteral("user email exists check"));
+        check(!users.createUser(
+                  QStringLiteral("Duplicate User"),
+                  QStringLiteral("TASK30.2.USER@example.com"),
+                  QStringLiteral("hash"),
+                  QStringLiteral("salt"),
+                  employeeRole.value.id()).success,
+              QStringLiteral("user duplicate email rejected"));
+        check(users.updateUser(
+                  userId,
+                  QStringLiteral("Task30.2 Updated User"),
+                  QStringLiteral("updated.task30.2@example.com"),
+                  employeeRole.value.id(),
+                  false).success,
+              QStringLiteral("user update"));
+        const auto updatedUser = users.findById(userId);
+        check(updatedUser.success &&
+                  updatedUser.value.fullName() ==
+                      QStringLiteral("Task30.2 Updated User") &&
+                  !updatedUser.value.isActive(),
+              QStringLiteral("user update persistence"));
+        check(!users.updateUser(
+                  userId,
+                  QStringLiteral("Invalid User"),
+                  QStringLiteral("invalid-email"),
+                  employeeRole.value.id(),
+                  true).success,
+              QStringLiteral("user update invalid email rejected"));
+        check(!users.updateUser(
+                  userId,
+                  QStringLiteral("Invalid Role"),
+                  QStringLiteral("valid.updated@example.com"),
+                  999999,
+                  true).success,
+              QStringLiteral("user update invalid role rejected"));
+        check(!users.findById(-1).success,
+              QStringLiteral("user negative ID rejected"));
+        check(!users.findById(999999).success,
+              QStringLiteral("user missing ID rejected"));
+        check(users.deleteUser(userId).success,
+              QStringLiteral("user deletion"));
+        check(!users.findById(userId).success &&
+                  !users.exists(userId).value,
+              QStringLiteral("user deletion persistence"));
+
+        CategoryRepository categories;
+
+        check(!categories.createCategory(
+                  QStringLiteral(""),
+                  QStringLiteral("Invalid category")).success,
+              QStringLiteral("category empty name rejected"));
+        const auto categoryCreate = categories.createCategory(
+            QStringLiteral("Task30.2 Category"),
+            QStringLiteral("Initial category"),
+            true);
+        check(categoryCreate.success,
+              QStringLiteral("category creation"));
+        const int categoryId = categoryCreate.value;
+        const auto categoryById = categories.findById(categoryId);
+        check(categoryById.success &&
+                  categoryById.value.name() ==
+                      QStringLiteral("Task30.2 Category"),
+              QStringLiteral("category ID retrieval"));
+        const auto categoryByName = categories.findByName(
+            QStringLiteral("Task30.2 Category"));
+        check(categoryByName.success &&
+                  categoryByName.value.id() == categoryId,
+              QStringLiteral("category name retrieval"));
+        check(categories.nameExists(
+                  QStringLiteral("Task30.2 Category")).success &&
+                  categories.nameExists(
+                      QStringLiteral("Task30.2 Category")).value,
+              QStringLiteral("category duplicate check"));
+        check(!categories.createCategory(
+                  QStringLiteral("Task30.2 Category"),
+                  QStringLiteral("Duplicate")).success,
+              QStringLiteral("category duplicate rejected"));
+        check(categories.updateCategory(
+                  categoryId,
+                  QStringLiteral("Task30.2 Updated Category"),
+                  QStringLiteral("Updated category"),
+                  false).success,
+              QStringLiteral("category update"));
+        const auto updatedCategory = categories.findById(categoryId);
+        check(updatedCategory.success &&
+                  updatedCategory.value.name() ==
+                      QStringLiteral("Task30.2 Updated Category") &&
+                  !updatedCategory.value.isActive(),
+              QStringLiteral("category update persistence"));
+        check(!categories.updateCategory(
+                  categoryId,
+                  QStringLiteral(""),
+                  QStringLiteral("Invalid"),
+                  true).success,
+              QStringLiteral("category update empty name rejected"));
+        check(!categories.updateCategory(
+                  999999,
+                  QStringLiteral("Missing"),
+                  QStringLiteral("Missing"),
+                  true).success,
+              QStringLiteral("category missing update rejected"));
+        check(categories.deleteCategory(categoryId).success,
+              QStringLiteral("category deletion"));
+        check(!categories.findById(categoryId).success &&
+                  !categories.exists(categoryId).value,
+              QStringLiteral("category deletion persistence"));
+
+        const auto secondCategory = categories.createCategory(
+            QStringLiteral("Task30.2 Product Category"),
+            QStringLiteral("Product parent"),
+            true);
+        check(secondCategory.success,
+              QStringLiteral("product parent category creation"));
+        const int productCategoryId = secondCategory.value;
+
+        ProductRepository products;
+
+        check(!products.createProduct(
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("Invalid"),
+                  QStringLiteral(""),
+                  productCategoryId,
+                  100,
+                  200,
+                  0,
+                  5).success,
+              QStringLiteral("product empty SKU rejected"));
+        check(!products.createProduct(
+                  QStringLiteral("TASK30-NEG"),
+                  QStringLiteral(""),
+                  QStringLiteral("Negative Product"),
+                  QStringLiteral(""),
+                  productCategoryId,
+                  -1,
+                  200,
+                  0,
+                  5).success,
+              QStringLiteral("product negative purchase price rejected"));
+        check(!products.createProduct(
+                  QStringLiteral("TASK30-STOCK"),
+                  QStringLiteral(""),
+                  QStringLiteral("Negative Stock"),
+                  QStringLiteral(""),
+                  productCategoryId,
+                  100,
+                  200,
+                  -1,
+                  5).success,
+              QStringLiteral("product negative stock rejected"));
+        check(!products.createProduct(
+                  QStringLiteral("TASK30-CATEGORY"),
+                  QStringLiteral(""),
+                  QStringLiteral("Missing Category"),
+                  QStringLiteral(""),
+                  999999,
+                  100,
+                  200,
+                  0,
+                  5).success,
+              QStringLiteral("product invalid category rejected"));
+
+        const auto productCreate = products.createProduct(
+            QStringLiteral("TASK30-001"),
+            QStringLiteral("BAR-TASK30-001"),
+            QStringLiteral("Task30.2 Product"),
+            QStringLiteral("Initial product"),
+            productCategoryId,
+            100,
+            250,
+            0,
+            5,
+            true);
+        check(productCreate.success,
+              QStringLiteral("product creation"));
+        const int productId = productCreate.value;
+        const auto productById = products.findById(productId);
+        check(productById.success &&
+                  productById.value.sku() == QStringLiteral("TASK30-001") &&
+                  productById.value.categoryId() == productCategoryId,
+              QStringLiteral("product ID retrieval and persistence"));
+        check(products.findBySku(
+                  QStringLiteral("TASK30-001")).success &&
+                  products.findBySku(
+                      QStringLiteral("TASK30-001")).value.id() == productId,
+              QStringLiteral("product SKU retrieval"));
+        check(products.skuExists(
+                  QStringLiteral("TASK30-001")).success &&
+                  products.skuExists(
+                      QStringLiteral("TASK30-001")).value,
+              QStringLiteral("product SKU exists check"));
+        check(!products.createProduct(
+                  QStringLiteral("TASK30-001"),
+                  QStringLiteral("BAR-DUPLICATE-SKU"),
+                  QStringLiteral("Duplicate SKU"),
+                  QStringLiteral(""),
+                  productCategoryId,
+                  100,
+                  250,
+                  0,
+                  5).success,
+              QStringLiteral("product duplicate SKU rejected"));
+        check(!products.createProduct(
+                  QStringLiteral("TASK30-DUP-BARCODE"),
+                  QStringLiteral("BAR-TASK30-001"),
+                  QStringLiteral("Duplicate Barcode"),
+                  QStringLiteral(""),
+                  productCategoryId,
+                  100,
+                  250,
+                  0,
+                  5).success,
+              QStringLiteral("product duplicate barcode rejected"));
+        check(products.updateProduct(
+                  productId,
+                  QStringLiteral("TASK30-001-UPD"),
+                  QStringLiteral("BAR-TASK30-001-UPD"),
+                  QStringLiteral("Task30.2 Updated Product"),
+                  QStringLiteral("Updated product"),
+                  productCategoryId,
+                  120,
+                  275,
+                  8,
+                  false).success,
+              QStringLiteral("product update"));
+        const auto updatedProduct = products.findById(productId);
+        check(updatedProduct.success &&
+                  updatedProduct.value.sku() ==
+                      QStringLiteral("TASK30-001-UPD") &&
+                  updatedProduct.value.lowStockThreshold() == 8 &&
+                  !updatedProduct.value.isActive(),
+              QStringLiteral("product update persistence"));
+        check(!products.updateProduct(
+                  productId,
+                  QStringLiteral("TASK30-001-UPD"),
+                  QStringLiteral("BAR-TASK30-001-UPD"),
+                  QStringLiteral("Invalid Category"),
+                  QStringLiteral(""),
+                  999999,
+                  120,
+                  275,
+                  8,
+                  true).success,
+              QStringLiteral("product update invalid category rejected"));
+        check(!products.findById(-1).success,
+              QStringLiteral("product negative ID rejected"));
+        check(!products.findById(999999).success,
+              QStringLiteral("product missing ID rejected"));
+        check(products.deleteProduct(productId).success,
+              QStringLiteral("product deletion"));
+        check(!products.findById(productId).success &&
+                  !products.exists(productId).value,
+              QStringLiteral("product deletion persistence"));
+
+        SupplierRepository suppliers;
+
+        check(!suppliers.createSupplier(
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("")).success,
+              QStringLiteral("supplier empty name rejected"));
+        check(!suppliers.createSupplier(
+                  QStringLiteral("Invalid Supplier"),
+                  QStringLiteral(""),
+                  QStringLiteral("invalid-email"),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("")).success,
+              QStringLiteral("supplier invalid email rejected"));
+        const auto supplierCreate = suppliers.createSupplier(
+            QStringLiteral("Task30.2 Supplier"),
+            QStringLiteral("Contact"),
+            QStringLiteral("SUPPLIER30@example.com"),
+            QStringLiteral("111111"),
+            QStringLiteral("Address"),
+            QStringLiteral("TAX30"),
+            QStringLiteral("Notes"),
+            true);
+        check(supplierCreate.success,
+              QStringLiteral("supplier creation"));
+        const int supplierId = supplierCreate.value;
+        const auto supplierById = suppliers.findById(supplierId);
+        check(supplierById.success &&
+                  supplierById.value.name() ==
+                      QStringLiteral("Task30.2 Supplier") &&
+                  supplierById.value.email() ==
+                      QStringLiteral("supplier30@example.com"),
+              QStringLiteral("supplier retrieval and persistence"));
+        check(suppliers.findByName(
+                  QStringLiteral("Task30.2 Supplier")).success &&
+                  suppliers.findByName(
+                      QStringLiteral("Task30.2 Supplier")).value.size() == 1,
+              QStringLiteral("supplier name lookup"));
+        check(suppliers.findByEmail(
+                  QStringLiteral("SUPPLIER30@example.com")).success &&
+                  suppliers.findByEmail(
+                      QStringLiteral("SUPPLIER30@example.com")).value.size() == 1,
+              QStringLiteral("supplier email lookup"));
+        check(suppliers.emailExists(
+                  QStringLiteral("SUPPLIER30@example.com")).success &&
+                  suppliers.emailExists(
+                      QStringLiteral("SUPPLIER30@example.com")).value,
+              QStringLiteral("supplier email exists check"));
+        check(suppliers.updateSupplier(
+                  supplierId,
+                  QStringLiteral("Task30.2 Updated Supplier"),
+                  QStringLiteral("Updated Contact"),
+                  QStringLiteral("UPDATED.SUPPLIER30@example.com"),
+                  QStringLiteral("222222"),
+                  QStringLiteral("Updated Address"),
+                  QStringLiteral("TAX30-UPD"),
+                  QStringLiteral("Updated Notes"),
+                  false).success,
+              QStringLiteral("supplier update"));
+        const auto updatedSupplier = suppliers.findById(supplierId);
+        check(updatedSupplier.success &&
+                  updatedSupplier.value.name() ==
+                      QStringLiteral("Task30.2 Updated Supplier") &&
+                  !updatedSupplier.value.isActive(),
+              QStringLiteral("supplier update persistence"));
+        check(!suppliers.updateSupplier(
+                  supplierId,
+                  QStringLiteral("Invalid Supplier"),
+                  QStringLiteral(""),
+                  QStringLiteral("bad-email"),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  true).success,
+              QStringLiteral("supplier update invalid email rejected"));
+        check(!suppliers.findById(-1).success,
+              QStringLiteral("supplier negative ID rejected"));
+        check(!suppliers.findById(999999).success,
+              QStringLiteral("supplier missing ID rejected"));
+        check(suppliers.deleteSupplier(supplierId).success,
+              QStringLiteral("supplier deletion"));
+        check(!suppliers.findById(supplierId).success &&
+                  !suppliers.exists(supplierId).value,
+              QStringLiteral("supplier deletion persistence"));
+
+        CustomerRepository customers;
+
+        check(!customers.createCustomer(
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("")).success,
+              QStringLiteral("customer empty name rejected"));
+        check(!customers.createCustomer(
+                  QStringLiteral("Invalid Customer"),
+                  QStringLiteral("invalid-email"),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("")).success,
+              QStringLiteral("customer invalid email rejected"));
+        const auto customerCreate = customers.createCustomer(
+            QStringLiteral("Task30.2 Customer"),
+            QStringLiteral("CUSTOMER30@example.com"),
+            QStringLiteral("333333"),
+            QStringLiteral("Address"),
+            QStringLiteral("TAX-CUST-30"),
+            QStringLiteral("Notes"),
+            true);
+        check(customerCreate.success,
+              QStringLiteral("customer creation"));
+        const int customerId = customerCreate.value;
+        const auto customerById = customers.findById(customerId);
+        check(customerById.success &&
+                  customerById.value.name() ==
+                      QStringLiteral("Task30.2 Customer") &&
+                  customerById.value.email() ==
+                      QStringLiteral("customer30@example.com"),
+              QStringLiteral("customer retrieval and persistence"));
+        check(customers.findByName(
+                  QStringLiteral("Task30.2 Customer")).success &&
+                  customers.findByName(
+                      QStringLiteral("Task30.2 Customer")).value.size() == 1,
+              QStringLiteral("customer name lookup"));
+        check(customers.findByEmail(
+                  QStringLiteral("CUSTOMER30@example.com")).success &&
+                  customers.findByEmail(
+                      QStringLiteral("CUSTOMER30@example.com")).value.size() == 1,
+              QStringLiteral("customer email lookup"));
+        check(customers.findByPhone(
+                  QStringLiteral("333333")).success &&
+                  customers.findByPhone(
+                      QStringLiteral("333333")).value.size() == 1,
+              QStringLiteral("customer phone lookup"));
+        check(customers.emailExists(
+                  QStringLiteral("CUSTOMER30@example.com")).success &&
+                  customers.emailExists(
+                      QStringLiteral("CUSTOMER30@example.com")).value,
+              QStringLiteral("customer email exists check"));
+        check(customers.updateCustomer(
+                  customerId,
+                  QStringLiteral("Task30.2 Updated Customer"),
+                  QStringLiteral("UPDATED.CUSTOMER30@example.com"),
+                  QStringLiteral("444444"),
+                  QStringLiteral("Updated Address"),
+                  QStringLiteral("TAX-CUST-30-UPD"),
+                  QStringLiteral("Updated Notes"),
+                  false).success,
+              QStringLiteral("customer update"));
+        const auto updatedCustomer = customers.findById(customerId);
+        check(updatedCustomer.success &&
+                  updatedCustomer.value.name() ==
+                      QStringLiteral("Task30.2 Updated Customer") &&
+                  !updatedCustomer.value.isActive(),
+              QStringLiteral("customer update persistence"));
+        check(!customers.updateCustomer(
+                  customerId,
+                  QStringLiteral("Invalid Customer"),
+                  QStringLiteral("bad-email"),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  true).success,
+              QStringLiteral("customer update invalid email rejected"));
+        check(!customers.findById(-1).success,
+              QStringLiteral("customer negative ID rejected"));
+        check(!customers.findById(999999).success,
+              QStringLiteral("customer missing ID rejected"));
+        check(customers.deleteCustomer(customerId).success,
+              QStringLiteral("customer deletion"));
+        check(!customers.findById(customerId).success &&
+                  !customers.exists(customerId).value,
+              QStringLiteral("customer deletion persistence"));
+
+        CategoryRepository workflowCategories;
+        const auto workflowCategory = workflowCategories.createCategory(
+            QStringLiteral("Task30.3 Workflow Category"),
+            QStringLiteral("Cross-repository workflow parent"), true);
+        check(workflowCategory.success,
+              QStringLiteral("workflow category creation"));
+
+        CustomerRepository workflowCustomers;
+        const auto workflowCustomer = workflowCustomers.createCustomer(
+            QStringLiteral("Task30.3 Customer"),
+            QStringLiteral("workflow30.customer@example.com"),
+            QStringLiteral("300300"), QStringLiteral("Workflow Address"),
+            QStringLiteral("WF-CUST"), QStringLiteral("Workflow customer"), true);
+        check(workflowCustomer.success,
+              QStringLiteral("workflow customer creation"));
+
+        SupplierRepository workflowSuppliers;
+        const auto workflowSupplier = workflowSuppliers.createSupplier(
+            QStringLiteral("Task30.3 Supplier"),
+            QStringLiteral("Workflow Contact"),
+            QStringLiteral("workflow30.supplier@example.com"),
+            QStringLiteral("300301"), QStringLiteral("Workflow Supplier Address"),
+            QStringLiteral("WF-SUP"), QStringLiteral("Workflow supplier"), true);
+        check(workflowSupplier.success,
+              QStringLiteral("workflow supplier creation"));
+
+        UserRepository workflowUsers;
+        const auto workflowRole = roles.findByName(QStringLiteral("EMPLOYEE"));
+        const auto workflowUser = workflowUsers.createUser(
+            QStringLiteral("Task30.3 User"),
+            QStringLiteral("workflow30.user@example.com"),
+            QStringLiteral("workflow-hash"), QStringLiteral("workflow-salt"),
+            workflowRole.value.id(), true);
+        check(workflowUser.success,
+              QStringLiteral("workflow user creation"));
+
+        ProductRepository workflowProducts;
+        const auto workflowProduct = workflowProducts.createProduct(
+            QStringLiteral("TASK30-WORKFLOW"),
+            QStringLiteral("BAR-TASK30-WORKFLOW"),
+            QStringLiteral("Task30.3 Workflow Product"),
+            QStringLiteral("Cross-repository workflow product"),
+            workflowCategory.value, 100, 250, 20, 5, true);
+        check(workflowProduct.success,
+              QStringLiteral("workflow product creation"));
+
+        TradeService trades;
+        const auto sale = trades.postSale(
+            QStringLiteral("S-TASK30-3"),
+            workflowCustomer.value, workflowUser.value,
+            QStringLiteral("2026-12-26"),
+            {{workflowProduct.value, 2, 250, 1000, 0}},
+            QStringLiteral("Task30.3 sale"));
+        check(sale.success,
+              QStringLiteral("workflow completed sale creation"));
+
+        SalesRepository sales;
+        const auto saleRecord = sales.findById(sale.value);
+        check(sale.success &&
+                  saleRecord.success &&
+                  saleRecord.value.status() == QStringLiteral("COMPLETED") &&
+                  saleRecord.value.totalMinor() == 550,
+              QStringLiteral("workflow sale persistence and total"));
+
+        DocumentService documents;
+        const auto invoice = documents.issueInvoice(
+            sale.value, QStringLiteral("INV-TASK30-3"),
+            QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
+            QStringLiteral("Task30.3 invoice"), workflowUser.value);
+        check(invoice.success,
+              QStringLiteral("invoice creation workflow"));
+
+        InvoiceRepository invoices;
+        const auto invoiceRecord = invoices.findById(invoice.value);
+        check(invoice.success &&
+                  invoiceRecord.success &&
+                  invoiceRecord.value.status() == QStringLiteral("ISSUED") &&
+                  invoiceRecord.value.saleId() == sale.value &&
+                  invoiceRecord.value.totalMinor() == 550,
+              QStringLiteral("invoice persistence and sale relationship"));
+        const auto invoiceItems = invoices.findItemsByInvoiceId(invoice.value);
+        check(invoice.success &&
+                  invoiceItems.success &&
+                  invoiceItems.value.size() == 1 &&
+                  invoiceItems.value.front().lineTotalMinor() == 500,
+              QStringLiteral("invoice item persistence"));
+        check(!documents.issueInvoice(
+                  sale.value, QStringLiteral("INV-TASK30-3-DUP"),
+                  QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
+                  QStringLiteral("Duplicate"), workflowUser.value).success,
+              QStringLiteral("duplicate invoice rejected"));
+        check(!documents.issueInvoice(
+                  999999, QStringLiteral("INV-TASK30-3-MISSING"),
+                  QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
+                  QStringLiteral("Missing sale"), workflowUser.value).success,
+              QStringLiteral("invoice missing sale rejected"));
+
+        const auto fullCredit = documents.creditEntireInvoice(
+            invoice.value, QStringLiteral("CN-TASK30-3-FULL"),
+            QStringLiteral("2026-12-27"), QStringLiteral("Full credit"),
+            workflowUser.value);
+        check(fullCredit.success,
+              QStringLiteral("full credit note creation"));
+        CreditNoteRepository credits;
+        const auto fullCreditRecord = credits.findById(fullCredit.value);
+        check(fullCredit.success &&
+                  fullCreditRecord.success &&
+                  fullCreditRecord.value.status() == QStringLiteral("ISSUED") &&
+                  fullCreditRecord.value.invoiceId() == invoice.value &&
+                  fullCreditRecord.value.amountMinor() == 550,
+              QStringLiteral("credit note persistence"));
+        const auto fullCreditItems =
+            credits.findItemsByCreditNoteId(fullCredit.value);
+        check(fullCredit.success &&
+                  fullCreditItems.success &&
+                  fullCreditItems.value.size() == 1 &&
+                  fullCreditItems.value.front().quantity() == 2,
+              QStringLiteral("credit note item persistence"));
+        check(!documents.creditEntireInvoice(
+                  invoice.value, QStringLiteral("CN-TASK30-3-EXCESS"),
+                  QStringLiteral("2026-12-27"), QStringLiteral("Excess"),
+                  workflowUser.value).success,
+              QStringLiteral("excess credit rejected"));
+        check(documents.voidCreditNote(fullCredit.value, workflowUser.value).success,
+              QStringLiteral("credit note void workflow"));
+        const auto voidedCredit = credits.findById(fullCredit.value);
+        check(voidedCredit.success &&
+                  voidedCredit.value.status() == QStringLiteral("VOIDED"),
+              QStringLiteral("credit void persistence"));
+
+        const auto saleForPartial = trades.postSale(
+            QStringLiteral("S-TASK30-3-PARTIAL"),
+            workflowCustomer.value, workflowUser.value,
+            QStringLiteral("2026-12-26"),
+            {{workflowProduct.value, 2, 250, 1000, 0}},
+            QStringLiteral("Partial credit sale"));
+        check(saleForPartial.success,
+              QStringLiteral("partial-credit prerequisite sale"));
+        const auto partialInvoice = documents.issueInvoice(
+            saleForPartial.value, QStringLiteral("INV-TASK30-3-PARTIAL"),
+            QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
+            QStringLiteral("Partial credit invoice"), workflowUser.value);
+        check(partialInvoice.success,
+              QStringLiteral("partial-credit invoice"));
+        const auto partialItems =
+            invoices.findItemsByInvoiceId(partialInvoice.value);
+        check(partialInvoice.success &&
+                  partialItems.success &&
+                  !partialItems.value.empty(),
+              QStringLiteral("partial-credit invoice item"));
+        const auto partialCredit = documents.creditItems(
+            partialInvoice.value, QStringLiteral("CN-TASK30-3-PARTIAL"),
+            QStringLiteral("2026-12-27"), QStringLiteral("Partial credit"),
+            workflowUser.value,
+            {{partialItems.value.front().id(), 1}});
+        check(partialCredit.success,
+              QStringLiteral("partial credit workflow"));
+        const auto partialCreditRecord = credits.findById(partialCredit.value);
+        check(partialCredit.success &&
+                  partialCreditRecord.success &&
+                  partialCreditRecord.value.amountMinor() == 275 &&
+                  credits.findItemsByCreditNoteId(partialCredit.value).value.size() == 1,
+              QStringLiteral("partial credit total and item persistence"));
+
+        const auto secondPartialCredit = documents.creditItems(
+            partialInvoice.value,
+            QStringLiteral("CN-TASK30-3-PARTIAL-2"),
+            QStringLiteral("2026-12-27"),
+            QStringLiteral("Second partial credit"),
+            workflowUser.value,
+            {{partialItems.value.front().id(), 1}});
+        check(secondPartialCredit.success,
+              QStringLiteral("exact cumulative partial credit limit"));
+        check(!documents.creditItems(
+                  partialInvoice.value,
+                  QStringLiteral("CN-TASK30-3-PARTIAL-EXCESS"),
+                  QStringLiteral("2026-12-27"),
+                  QStringLiteral("Excess partial credit"),
+                  workflowUser.value,
+                  {{partialItems.value.front().id(), 1}}).success,
+              QStringLiteral("cumulative partial credit excess rejected"));
+
+        const auto thirdCreditAttempt =
+            credits.addCreditNoteItem(
+                secondPartialCredit.value,
+                partialItems.value.front().id(),
+                partialItems.value.front().productId(),
+                partialItems.value.front().productDescription(),
+                1,
+                partialItems.value.front().unitSellingPriceMinor(),
+                partialItems.value.front().taxRateBasisPoints(),
+                0);
+        check(!thirdCreditAttempt.success,
+              QStringLiteral("direct credit item cumulative quantity trigger rejected"));
+
+        check(documents.voidCreditNote(partialCredit.value, workflowUser.value).success &&
+                  documents.voidCreditNote(secondPartialCredit.value, workflowUser.value).success,
+              QStringLiteral("voided partial credits release quantity"));
+        const auto afterVoidCredit = documents.creditItems(
+            partialInvoice.value,
+            QStringLiteral("CN-TASK30-3-AFTER-VOID"),
+            QStringLiteral("2026-12-28"),
+            QStringLiteral("Credit after void"),
+            workflowUser.value,
+            {{partialItems.value.front().id(), 2}});
+        check(afterVoidCredit.success,
+              QStringLiteral("voided credits release cumulative quantity"));
+
+        const auto salePayment = documents.recordPayment(
+            sale.value, 0, QStringLiteral("PAY-TASK30-3-SALE"),
+            550, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
+            QStringLiteral("Sale payment"), workflowUser.value);
+        check(salePayment.success,
+              QStringLiteral("sale payment creation"));
+        PaymentRepository payments;
+        const auto salePaymentRecord = payments.findById(salePayment.value);
+        check(salePayment.success &&
+                  salePaymentRecord.success &&
+                  salePaymentRecord.value.saleId() == sale.value &&
+                  salePaymentRecord.value.purchaseId() == 0 &&
+                  salePaymentRecord.value.amountMinor() == 550,
+              QStringLiteral("sale payment persistence"));
+        check(!documents.recordPayment(
+                  999999, 0, QStringLiteral("PAY-TASK30-3-MISSING-SALE"),
+                  100, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
+                  QStringLiteral("Missing sale"), workflowUser.value).success,
+              QStringLiteral("payment missing sale rejected"));
+        check(!documents.recordPayment(
+                  0, 0, QStringLiteral("PAY-TASK30-3-NO-PARENT"),
+                  100, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
+                  QStringLiteral("No parent"), workflowUser.value).success,
+              QStringLiteral("payment without parent rejected"));
+        check(!documents.recordPayment(
+                  sale.value, 0, QStringLiteral("PAY-TASK30-3-ZERO"),
+                  0, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
+                  QStringLiteral("Zero"), workflowUser.value).success,
+              QStringLiteral("zero payment rejected"));
+        check(!documents.recordPayment(
+                  sale.value, 0, QStringLiteral("PAY-TASK30-3-OVER"),
+                  551, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
+                  QStringLiteral("Overpayment"), workflowUser.value).success,
+              QStringLiteral("sale overpayment rejected"));
+
+        const auto purchase = trades.receivePurchase(
+            QStringLiteral("P-TASK30-3"),
+            workflowSupplier.value, workflowUser.value,
+            QStringLiteral("2026-12-26"),
+            {{workflowProduct.value, 4, 100, 0, 0}},
+            QStringLiteral("Task30.3 purchase"));
+        check(purchase.success,
+              QStringLiteral("workflow received purchase creation"));
+        const auto purchasePayment = documents.recordPayment(
+            0, purchase.value, QStringLiteral("PAY-TASK30-3-PURCHASE"),
+            400, QStringLiteral("BANK_TRANSFER"), QStringLiteral("2026-12-26"),
+            QStringLiteral("Purchase payment"), workflowUser.value);
+        check(purchasePayment.success,
+              QStringLiteral("purchase payment creation"));
+        const auto purchasePaymentRecord = payments.findById(purchasePayment.value);
+        check(purchasePayment.success &&
+                  purchasePaymentRecord.success &&
+                  purchasePaymentRecord.value.purchaseId() == purchase.value &&
+                  purchasePaymentRecord.value.saleId() == 0,
+              QStringLiteral("purchase payment persistence"));
+
+        const auto refund = documents.recordRefund(
+            salePayment.value, QStringLiteral("REF-TASK30-3-1"),
+            100, QStringLiteral("CASH"), QStringLiteral("Workflow refund"),
+            QStringLiteral("2026-12-27"), workflowUser.value);
+        check(refund.success,
+              QStringLiteral("refund creation"));
+        RefundRepository refunds;
+        const auto refundRecord = refunds.findById(refund.value);
+        check(refund.success &&
+                  refundRecord.success &&
+                  refundRecord.value.originalPaymentId() == salePayment.value &&
+                  refundRecord.value.amountMinor() == 100,
+              QStringLiteral("refund payment relationship and persistence"));
+        check(!documents.recordRefund(
+                  salePayment.value, QStringLiteral("REF-TASK30-3-EXCESS"),
+                  451, QStringLiteral("CASH"), QStringLiteral("Excess refund"),
+                  QStringLiteral("2026-12-27"), workflowUser.value).success,
+              QStringLiteral("refund exceeding payment balance rejected"));
+        check(!documents.recordRefund(
+                  999999, QStringLiteral("REF-TASK30-3-MISSING"),
+                  100, QStringLiteral("CASH"), QStringLiteral("Missing payment"),
+                  QStringLiteral("2026-12-27"), workflowUser.value).success,
+              QStringLiteral("refund missing payment rejected"));
+        check(refunds.findByPaymentId(salePayment.value).success &&
+                  refunds.findByPaymentId(salePayment.value).value.size() == 1,
+              QStringLiteral("refund lookup by payment"));
+
+        ReturnService returns;
+        const auto saleItemsForReturn = sales.findItemsBySaleId(sale.value);
+        const auto salesReturn = returns.complete(
+            false, sale.value, workflowUser.value,
+            QStringLiteral("SR-TASK30-3"), QStringLiteral("2026-12-27"),
+            QStringLiteral("Workflow sales return"),
+            {{saleItemsForReturn.value.front().id(), 1}});
+        check(salesReturn.success,
+              QStringLiteral("sales return workflow"));
+        SalesReturnRepository salesReturns;
+        const auto salesReturnItems =
+            salesReturns.findItemsByReturnId(salesReturn.value);
+        check(salesReturn.success &&
+                  salesReturnItems.success &&
+                  salesReturnItems.value.size() == 1 &&
+                  salesReturnItems.value.front().quantity() == 1,
+              QStringLiteral("sales return item persistence"));
+        check(!returns.complete(
+                  false, sale.value, workflowUser.value,
+                  QStringLiteral("SR-TASK30-3-EXCESS"),
+                  QStringLiteral("2026-12-27"),
+                  QStringLiteral("Excess sales return"),
+                  {{saleItemsForReturn.value.front().id(), 2}}).success,
+              QStringLiteral("sales return excess quantity rejected"));
+
+        PurchaseRepository workflowPurchases;
+        const auto purchaseItems =
+            workflowPurchases.findItemsByPurchaseId(purchase.value);
+        const auto purchaseReturn = returns.complete(
+            true, purchase.value, workflowUser.value,
+            QStringLiteral("PR-TASK30-3"), QStringLiteral("2026-12-27"),
+            QStringLiteral("Workflow purchase return"),
+            {{purchaseItems.value.front().id(), 1}});
+        check(purchaseReturn.success,
+              QStringLiteral("purchase return workflow"));
+        PurchaseReturnRepository purchaseReturns;
+        const auto purchaseReturnItems =
+            purchaseReturns.findItemsByReturnId(purchaseReturn.value);
+        check(purchaseReturn.success &&
+                  purchaseReturnItems.success &&
+                  purchaseReturnItems.value.size() == 1 &&
+                  purchaseReturnItems.value.front().quantity() == 1,
+              QStringLiteral("purchase return item persistence"));
+        check(!returns.complete(
+                  true, purchase.value, workflowUser.value,
+                  QStringLiteral("PR-TASK30-3-EXCESS"),
+                  QStringLiteral("2026-12-27"),
+                  QStringLiteral("Excess purchase return"),
+                  {{purchaseItems.value.front().id(), 5}}).success,
+              QStringLiteral("purchase return excess quantity rejected"));
+
+        QSqlQuery auditFailure(fixture.connection());
+        check(auditFailure.exec(QStringLiteral(
+                  "CREATE TEMP TRIGGER task30_invoice_audit_failure "
+                  "BEFORE INSERT ON audit_logs "
+                  "WHEN NEW.entity_type='INVOICE' "
+                  "BEGIN "
+                  "SELECT RAISE(ABORT, 'task30 invoice audit failure'); "
+                  "END")),
+              QStringLiteral("invoice audit failure trigger"));
+        const auto auditSale = trades.postSale(
+            QStringLiteral("S-TASK30-3-AUDIT-FAIL"),
+            workflowCustomer.value, workflowUser.value,
+            QStringLiteral("2026-12-26"),
+            {{workflowProduct.value, 1, 250, 0, 0}},
+            QStringLiteral("Audit rollback sale"));
+        const int invoiceCountBefore =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM invoices "
+                "WHERE invoice_number LIKE 'INV-TASK30-3-AUDIT-%';"));
+        const auto failedAuditInvoice = documents.issueInvoice(
+            auditSale.value, QStringLiteral("INV-TASK30-3-AUDIT-FAIL"),
+            QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
+            QStringLiteral("Audit failure invoice"), workflowUser.value);
+        check(!failedAuditInvoice.success,
+              QStringLiteral("invoice audit failure rejected"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM invoices "
+                  "WHERE invoice_number LIKE 'INV-TASK30-3-AUDIT-%';")) ==
+                  invoiceCountBefore,
+              QStringLiteral("invoice audit failure rollback"));
+        auditFailure.exec(QStringLiteral(
+            "DROP TRIGGER task30_invoice_audit_failure"));
+
+        InventoryRepository inventory;
+        const int inventoryInitialStock =
+            inventory.getStockByProductId(workflowProduct.value).success
+                ? inventory.getStockByProductId(workflowProduct.value).value
+                : -1;
+        check(inventoryInitialStock >= 0,
+              QStringLiteral("inventory initial stock retrieval"));
+
+        const auto adjustmentIncrease =
+            inventory.requestStockAdjustment(
+                workflowProduct.value, 5,
+                QStringLiteral("Task30.4 stock increase"),
+                workflowUser.value, 5);
+        check(adjustmentIncrease.success,
+              QStringLiteral("inventory stock increase adjustment"));
+        check(inventory.getStockByProductId(
+                  workflowProduct.value).success &&
+                  inventory.getStockByProductId(
+                      workflowProduct.value).value ==
+                      inventoryInitialStock + 5,
+              QStringLiteral("inventory stock increase persistence"));
+        const auto increaseMovements =
+            inventory.findMovementsBySource(
+                QStringLiteral("STOCK_ADJUSTMENT"),
+                adjustmentIncrease.value);
+        check(adjustmentIncrease.success &&
+                  increaseMovements.success &&
+                  increaseMovements.value.size() == 1 &&
+                  increaseMovements.value.front().quantityChange() == 5,
+              QStringLiteral("inventory increase movement persistence"));
+
+        const auto adjustmentDecrease =
+            inventory.requestStockAdjustment(
+                workflowProduct.value, -3,
+                QStringLiteral("Task30.4 stock decrease"),
+                workflowUser.value, 5);
+        check(adjustmentDecrease.success,
+              QStringLiteral("inventory stock decrease adjustment"));
+        check(inventory.getStockByProductId(
+                  workflowProduct.value).success &&
+                  inventory.getStockByProductId(
+                      workflowProduct.value).value ==
+                      inventoryInitialStock + 2,
+              QStringLiteral("inventory stock decrease persistence"));
+        const auto decreaseMovements =
+            inventory.findMovementsBySource(
+                QStringLiteral("STOCK_ADJUSTMENT"),
+                adjustmentDecrease.value);
+        check(adjustmentDecrease.success &&
+                  decreaseMovements.success &&
+                  decreaseMovements.value.size() == 1 &&
+                  decreaseMovements.value.front().quantityChange() == -3,
+              QStringLiteral("inventory decrease movement persistence"));
+
+        check(!inventory.requestStockAdjustment(
+                  999999, 1, QStringLiteral("Missing product"),
+                  workflowUser.value, 5).success,
+              QStringLiteral("inventory adjustment missing product rejected"));
+        check(!inventory.requestStockAdjustment(
+                  workflowProduct.value, 0, QStringLiteral("Zero adjustment"),
+                  workflowUser.value, 5).success,
+              QStringLiteral("inventory zero adjustment rejected"));
+        check(!inventory.requestStockAdjustment(
+                  workflowProduct.value,
+                  -inventory.getStockByProductId(workflowProduct.value).value - 1,
+                  QStringLiteral("Negative stock"),
+                  workflowUser.value, 100).success,
+              QStringLiteral("inventory negative stock adjustment rejected"));
+
+        const auto reconciliation =
+            inventory.reconcileAllStock();
+        check(reconciliation.success,
+              QStringLiteral("inventory reconciliation execution"));
+        check(reconciliation.success && reconciliation.value,
+              QStringLiteral("inventory reconciliation consistency"));
+
+        const auto purchaseMovements =
+            inventory.findMovementsBySource(
+                QStringLiteral("PURCHASE"), purchase.value);
+        check(purchase.success &&
+                  purchaseMovements.success &&
+                  !purchaseMovements.value.empty(),
+              QStringLiteral("purchase inventory movement persistence"));
+        const auto saleMovements =
+            inventory.findMovementsBySource(
+                QStringLiteral("SALE"), sale.value);
+        check(sale.success &&
+                  saleMovements.success &&
+                  !saleMovements.value.empty(),
+              QStringLiteral("sale inventory movement persistence"));
+        const auto salesReturnMovements =
+            inventory.findMovementsBySource(
+                QStringLiteral("SALES_RETURN"), salesReturn.value);
+        check(salesReturn.success &&
+                  salesReturnMovements.success &&
+                  !salesReturnMovements.value.empty(),
+              QStringLiteral("sales return inventory movement persistence"));
+        const auto purchaseReturnMovements =
+            inventory.findMovementsBySource(
+                QStringLiteral("PURCHASE_RETURN"), purchaseReturn.value);
+        check(purchaseReturn.success &&
+                  purchaseReturnMovements.success &&
+                  !purchaseReturnMovements.value.empty(),
+              QStringLiteral("purchase return inventory movement persistence"));
+
+        QSqlQuery directStock(fixture.connection());
+        const int directStockBefore =
+            inventory.getStockByProductId(workflowProduct.value).value;
+        check(!directStock.exec(QStringLiteral(
+                  "UPDATE products SET stock_quantity=stock_quantity+1 "
+                  "WHERE id=") + QString::number(workflowProduct.value)),
+              QStringLiteral("direct stock update trigger rejected"));
+        check(inventory.getStockByProductId(
+                  workflowProduct.value).success &&
+                  inventory.getStockByProductId(
+                      workflowProduct.value).value == directStockBefore,
+              QStringLiteral("direct stock update left stock unchanged"));
+
+        QSqlQuery invalidMovement(fixture.connection());
+        check(!invalidMovement.exec(
+                  QStringLiteral(
+                      "INSERT INTO inventory_movements("
+                      "product_id,movement_type,direction,quantity,"
+                      "quantity_change,quantity_before,quantity_after,"
+                      "source_type,source_id,source_item_id,source_key,"
+                      "movement_date,reason"
+                      ") VALUES(") +
+                  QString::number(workflowProduct.value) +
+                  QStringLiteral(
+                      ",'STOCK_ADJUSTMENT_IN','IN',0,"
+                      "0,0,0,'STOCK_ADJUSTMENT',0,0,"
+                      "'TASK30.4.INVALID','2026-12-26','Invalid movement');")),
+              QStringLiteral("invalid inventory movement rejected"));
+        check(!QSqlDatabase::database(
+                  QStringLiteral("smartstock"), false).isValid() == false,
+              QStringLiteral("inventory trigger database remains open"));
+
+        QSqlQuery movementCountQuery(fixture.connection());
+        check(movementCountQuery.exec(
+                  QStringLiteral("SELECT COUNT(*) FROM inventory_movements "
+                                 "WHERE source_key='TASK30.4.INVALID';")) &&
+                  movementCountQuery.next() &&
+                  movementCountQuery.value(0).toInt() == 0,
+              QStringLiteral("invalid movement left no record"));
+
+        const auto movementList =
+            inventory.findMovementsByProductId(workflowProduct.value);
+        if (movementList.success && !movementList.value.empty()) {
+            QSqlQuery appendMovement(fixture.connection());
+            const int movementId = movementList.value.front().id();
+            check(!appendMovement.exec(
+                      QStringLiteral("UPDATE inventory_movements "
+                                     "SET reason='Changed' WHERE id=") +
+                      QString::number(movementId)),
+                  QStringLiteral("inventory movement update rejected"));
+            check(!appendMovement.exec(
+                      QStringLiteral("DELETE FROM inventory_movements "
+                                     "WHERE id=") +
+                      QString::number(movementId)),
+                  QStringLiteral("inventory movement deletion rejected"));
+        } else {
+            check(false,
+                  QStringLiteral("inventory movement append-only fixture"));
+        }
+
+        AuditLogRepository auditLogs;
+        const auto auditCreate = auditLogs.createAuditLog(
+            workflowUser.value,
+            QStringLiteral("TASK30.4.AUDIT"),
+            QStringLiteral("INVENTORY_TEST"),
+            workflowProduct.value,
+            QStringLiteral(""),
+            QStringLiteral(""),
+            QStringLiteral("Task30.4 audit entry"));
+        check(auditCreate.success,
+              QStringLiteral("audit log insertion"));
+        const auto auditById = auditLogs.findById(auditCreate.value);
+        check(auditCreate.success &&
+                  auditById.success &&
+                  auditById.value.action() == QStringLiteral("TASK30.4.AUDIT") &&
+                  auditById.value.entityType() == QStringLiteral("INVENTORY_TEST") &&
+                  auditById.value.entityId() == workflowProduct.value &&
+                  auditById.value.userId() == workflowUser.value,
+              QStringLiteral("audit retrieval and actor/entity persistence"));
+        check(!auditLogs.createAuditLog(
+                  workflowUser.value,
+                  QStringLiteral("TASK30.4.SENSITIVE"),
+                  QStringLiteral("INVENTORY_TEST"),
+                  workflowProduct.value,
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("contains password")).success,
+              QStringLiteral("audit sensitive content rejected"));
+        check(!auditLogs.createAuditLog(
+                  999999,
+                  QStringLiteral("TASK30.4.MISSING_USER"),
+                  QStringLiteral("INVENTORY_TEST"),
+                  workflowProduct.value,
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("missing user")).success,
+              QStringLiteral("audit missing actor rejected"));
+
+        QSqlQuery appendAudit(fixture.connection());
+        check(!appendAudit.exec(
+                  QStringLiteral("UPDATE audit_logs "
+                                 "SET action='CHANGED' "
+                                 "WHERE id=") +
+                  QString::number(auditCreate.value)),
+              QStringLiteral("audit update trigger rejected"));
+        check(!appendAudit.exec(
+                  QStringLiteral("DELETE FROM audit_logs "
+                                 "WHERE id=") +
+                  QString::number(auditCreate.value)),
+              QStringLiteral("audit delete trigger rejected"));
+        const auto auditAfterAppend =
+            auditLogs.findById(auditCreate.value);
+        check(auditCreate.success &&
+                  auditAfterAppend.success &&
+                  auditAfterAppend.value.action() ==
+                      QStringLiteral("TASK30.4.AUDIT"),
+              QStringLiteral("audit append-only record preserved"));
+
+        AuditRepository auditBusiness;
+        check(auditBusiness.append(
+                  workflowUser.value,
+                  QStringLiteral("TASK30.4.BUSINESS"),
+                  QStringLiteral("INVENTORY_TEST"),
+                  workflowProduct.value,
+                  QStringLiteral("Task30.4 business audit")).success,
+              QStringLiteral("AuditRepository business insertion"));
+        const auto auditBusinessRecords =
+            auditLogs.findByAction(QStringLiteral("TASK30.4.BUSINESS"));
+        check(auditBusinessRecords.success &&
+                  auditBusinessRecords.value.size() == 1,
+              QStringLiteral("AuditRepository business retrieval"));
+
+        QSqlQuery saleMovementFailure(fixture.connection());
+        check(saleMovementFailure.exec(QStringLiteral(
+                  "CREATE TEMP TRIGGER task30_sale_movement_failure "
+                  "BEFORE INSERT ON inventory_movements "
+                  "WHEN NEW.movement_type='SALE' "
+                  "BEGIN "
+                  "SELECT RAISE(ABORT, 'task30 sale movement failure'); "
+                  "END")),
+              QStringLiteral("sale movement failure trigger"));
+        const int stockBeforeFailure =
+            inventory.getStockByProductId(workflowProduct.value).value;
+        const int saleCountBefore =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM sales "
+                "WHERE reference_number='S-TASK30-4-ROLLBACK';"));
+        const int movementCountBefore =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM inventory_movements "
+                "WHERE product_id=") +
+                QString::number(workflowProduct.value));
+        const int saleAuditCountBefore =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM audit_logs "
+                "WHERE action='COMPLETE' "
+                "AND entity_type='SALE';"));
+        const auto failedSale = trades.postSale(
+            QStringLiteral("S-TASK30-4-ROLLBACK"),
+            workflowCustomer.value,
+            workflowUser.value,
+            QStringLiteral("2026-12-26"),
+            {{workflowProduct.value, 1, 250, 0, 0}},
+            QStringLiteral("Task30.4 rollback sale"));
+        check(!failedSale.success,
+              QStringLiteral("sale movement failure rejected"));
+        check(inventory.getStockByProductId(
+                  workflowProduct.value).success &&
+                  inventory.getStockByProductId(
+                      workflowProduct.value).value == stockBeforeFailure,
+              QStringLiteral("sale movement failure stock rollback"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM sales "
+                  "WHERE reference_number='S-TASK30-4-ROLLBACK';")) ==
+                  saleCountBefore,
+              QStringLiteral("sale movement failure parent rollback"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM inventory_movements "
+                  "WHERE product_id=") +
+                  QString::number(workflowProduct.value)) ==
+                  movementCountBefore,
+              QStringLiteral("sale movement failure movement rollback"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM audit_logs "
+                  "WHERE action='COMPLETE' "
+                  "AND entity_type='SALE';")) ==
+                  saleAuditCountBefore,
+              QStringLiteral("sale movement failure audit rollback"));
+        saleMovementFailure.exec(QStringLiteral(
+            "DROP TRIGGER task30_sale_movement_failure"));
+
+        AuthorizationService& inventoryAuthorization = authorization;
+        InventoryService inventoryService(
+            inventoryAuthorization,
+            QStringLiteral("smartstock"));
+
+        inventoryAuthorization.clearSession();
+        check(!inventoryService.requestAdjustment(
+                  workflowProduct.value,
+                  1,
+                  QStringLiteral("Unauthenticated adjustment")).success,
+              QStringLiteral("inventory unauthenticated mutation rejected"));
+        check(!inventoryService.reconcileAll().success,
+              QStringLiteral("inventory unauthenticated reconciliation rejected"));
+
+        const auto inventoryEmployee =
+            authorizationUsers.findById(workflowUser.value);
+        check(inventoryEmployee.success &&
+                  inventoryAuthorization.establishSession(
+                      inventoryEmployee.value).success,
+              QStringLiteral("inventory employee session established"));
+        check(!inventoryService.requestAdjustment(
+                  workflowProduct.value,
+                  1,
+                  QStringLiteral("Employee adjustment")).success,
+              QStringLiteral("inventory employee adjustment denied"));
+        check(!inventoryService.completeAdjustment(
+                  999999).success,
+              QStringLiteral("inventory employee completion denied"));
+        check(inventoryService.reconcileAll().success &&
+                  inventoryService.reconcileAll().value,
+              QStringLiteral("inventory employee reconciliation allowed"));
+
+        UserRepository inventoryAdminUsers;
+        const auto inventoryAdminCreate =
+            inventoryAdminUsers.createUser(
+                QStringLiteral("Task31.2 Administrator"),
+                QStringLiteral("task31.inventory.admin@example.com"),
+                QStringLiteral("inventory-admin-hash"),
+                QStringLiteral("inventory-admin-salt"),
+                adminRole.value.id(),
+                true);
+        check(inventoryAdminCreate.success,
+              QStringLiteral("inventory administrator actor creation"));
+        const auto inventoryAdmin =
+            inventoryAdminUsers.findById(inventoryAdminCreate.value);
+        check(inventoryAdmin.success &&
+                  inventoryAuthorization.establishSession(
+                      inventoryAdmin.value).success,
+              QStringLiteral("inventory administrator session established"));
+
+        const int inventoryServiceStockBefore =
+            inventory.getStockByProductId(
+                workflowProduct.value).value;
+        const int inventoryAuditBefore =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM audit_logs"));
+        const auto inventoryAdjustment =
+            inventoryService.requestAdjustment(
+                workflowProduct.value,
+                2,
+                QStringLiteral("Task31.2 valid adjustment"),
+                0);
+        check(inventoryAdjustment.success,
+              QStringLiteral("inventory valid administrator adjustment"));
+        check(inventory.getStockByProductId(
+                  workflowProduct.value).value ==
+                  inventoryServiceStockBefore + 2,
+              QStringLiteral("inventory service adjustment stock persistence"));
+        const auto validAdjustmentMovements =
+            inventory.findMovementsBySource(
+                QStringLiteral("STOCK_ADJUSTMENT"),
+                inventoryAdjustment.value);
+        check(validAdjustmentMovements.success &&
+                  validAdjustmentMovements.value.size() == 1 &&
+                  validAdjustmentMovements.value.front().quantityChange() == 2 &&
+                  validAdjustmentMovements.value.front().quantityBefore() ==
+                      inventoryServiceStockBefore &&
+                  validAdjustmentMovements.value.front().quantityAfter() ==
+                      inventoryServiceStockBefore + 2,
+              QStringLiteral("inventory service adjustment movement correctness"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM audit_logs")) ==
+                  inventoryAuditBefore,
+              QStringLiteral("inventory adjustment does not duplicate audit records"));
+
+        check(!inventoryService.requestAdjustment(
+                  999999,
+                  1,
+                  QStringLiteral("Missing product")).success,
+              QStringLiteral("inventory service missing product rejected"));
+        check(!inventoryService.requestAdjustment(
+                  workflowProduct.value,
+                  0,
+                  QStringLiteral("Zero adjustment")).success,
+              QStringLiteral("inventory service zero adjustment rejected"));
+
+        const int pendingStockBefore =
+            inventory.getStockByProductId(
+                workflowProduct.value).value;
+        InventoryRepository directInventory(
+            QStringLiteral("smartstock"));
+        const auto pendingAdjustment =
+            directInventory.requestStockAdjustment(
+                workflowProduct.value,
+                3,
+                QStringLiteral("Task31.2 pending adjustment"),
+                inventoryAdmin.value.id(),
+                0,
+                0);
+        check(pendingAdjustment.success,
+              QStringLiteral("pending inventory adjustment created"));
+        check(inventory.getStockByProductId(
+                  workflowProduct.value).value ==
+                  pendingStockBefore,
+              QStringLiteral("pending inventory adjustment leaves stock unchanged"));
+        check(inventoryService.completeAdjustment(
+                  pendingAdjustment.value).success,
+              QStringLiteral("inventory administrator completes pending adjustment"));
+        check(inventory.getStockByProductId(
+                  workflowProduct.value).value ==
+                  pendingStockBefore + 3,
+              QStringLiteral("completed pending adjustment stock persistence"));
+        const auto completedMovements =
+            inventory.findMovementsBySource(
+                QStringLiteral("STOCK_ADJUSTMENT"),
+                pendingAdjustment.value);
+        check(completedMovements.success &&
+                  completedMovements.value.size() == 1 &&
+                  completedMovements.value.front().quantityChange() == 3,
+              QStringLiteral("completed pending adjustment movement persistence"));
+        check(!inventoryService.completeAdjustment(
+                  999999).success,
+              QStringLiteral("inventory service missing completion rejected"));
+
+        const int triggerStockBefore =
+            inventory.getStockByProductId(
+                workflowProduct.value).value;
+        const int triggerRequestCountBefore =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM stock_adjustment_requests"));
+        const int triggerMovementCountBefore =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM inventory_movements "
+                "WHERE product_id=") +
+                QString::number(workflowProduct.value));
+        QSqlQuery inventoryFailure(fixture.connection());
+        check(inventoryFailure.exec(QStringLiteral(
+                  "CREATE TEMP TRIGGER task31_inventory_movement_failure "
+                  "BEFORE INSERT ON inventory_movements "
+                  "WHEN NEW.movement_type LIKE 'STOCK_ADJUSTMENT%' "
+                  "BEGIN "
+                  "SELECT RAISE(ABORT, 'task31 inventory movement failure'); "
+                  "END")),
+              QStringLiteral("inventory service failure trigger created"));
+        const auto failedAdjustment =
+            inventoryService.requestAdjustment(
+                workflowProduct.value,
+                4,
+                QStringLiteral("Task31.2 rollback adjustment"),
+                0);
+        check(!failedAdjustment.success,
+              QStringLiteral("inventory service movement failure rejected"));
+        check(inventory.getStockByProductId(
+                  workflowProduct.value).value ==
+                  triggerStockBefore,
+              QStringLiteral("inventory service failure stock rollback"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM stock_adjustment_requests")) ==
+                  triggerRequestCountBefore,
+              QStringLiteral("inventory service failure request rollback"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM inventory_movements "
+                  "WHERE product_id=") +
+                  QString::number(workflowProduct.value)) ==
+                  triggerMovementCountBefore,
+              QStringLiteral("inventory service failure movement rollback"));
+        inventoryFailure.exec(QStringLiteral(
+            "DROP TRIGGER task31_inventory_movement_failure"));
+
+        check(inventoryService.reconcileProduct(
+                  workflowProduct.value).success &&
+                  inventoryService.reconcileProduct(
+                      workflowProduct.value).value,
+              QStringLiteral("inventory service product reconciliation"));
+        check(inventoryService.reconcileAll().success &&
+                  inventoryService.reconcileAll().value,
+              QStringLiteral("inventory service full reconciliation"));
+
+        inventoryAuthorization.clearSession();
+        check(!inventoryService.requestAdjustment(
+                  workflowProduct.value,
+                  1,
+                  QStringLiteral("Logout adjustment")).success,
+              QStringLiteral("inventory service logout mutation denied"));
+
+        CatalogService catalog(inventoryAuthorization);
+        PartyService parties(inventoryAuthorization);
+
+        check(!catalog.createCategory(
+                  QStringLiteral("Task31.3 Unauthenticated Category"),
+                  QStringLiteral("Unauthorized")).success,
+              QStringLiteral("catalog unauthenticated category creation denied"));
+        check(!parties.createCustomer(
+                  QStringLiteral("Task31.3 Unauthenticated Customer"),
+                  QStringLiteral("unauthenticated@example.com"),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("")).success,
+              QStringLiteral("party unauthenticated customer creation denied"));
+
+        const auto catalogEmployee =
+            authorizationUsers.findById(workflowUser.value);
+        check(catalogEmployee.success &&
+                  inventoryAuthorization.establishSession(
+                      catalogEmployee.value).success,
+              QStringLiteral("catalog employee session established"));
+        check(!catalog.createCategory(
+                  QStringLiteral("Task31.3 Employee Category"),
+                  QStringLiteral("Employee denied")).success,
+              QStringLiteral("catalog employee category creation denied"));
+        check(!parties.createSupplier(
+                  QStringLiteral("Task31.3 Employee Supplier"),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("")).success,
+              QStringLiteral("party employee supplier creation denied"));
+
+        const auto catalogAdmin =
+            inventoryAuthorization.establishSession(
+                inventoryAdmin.value);
+        check(catalogAdmin.success,
+              QStringLiteral("catalog administrator session established"));
+
+        const auto catalogCategory = catalog.createCategory(
+            QStringLiteral("Task31.3 Category"),
+            QStringLiteral("Catalog category"),
+            true);
+        check(catalogCategory.success,
+              QStringLiteral("catalog category creation"));
+        CategoryRepository catalogCategories;
+        const auto catalogCategoryRecord =
+            catalogCategories.findById(catalogCategory.value);
+        check(catalogCategory.success &&
+                  catalogCategoryRecord.success &&
+                  catalogCategoryRecord.value.name() ==
+                      QStringLiteral("Task31.3 Category"),
+              QStringLiteral("catalog category persistence"));
+        check(catalog.updateCategory(
+                  catalogCategory.value,
+                  QStringLiteral("Task31.3 Updated Category"),
+                  QStringLiteral("Updated catalog category"),
+                  false).success,
+              QStringLiteral("catalog category update"));
+        const auto updatedCatalogCategory =
+            catalogCategories.findById(catalogCategory.value);
+        check(updatedCatalogCategory.success &&
+                  updatedCatalogCategory.value.name() ==
+                      QStringLiteral("Task31.3 Updated Category") &&
+                  !updatedCatalogCategory.value.isActive(),
+              QStringLiteral("catalog category update persistence"));
+
+        const auto catalogProduct = catalog.createProduct(
+            QStringLiteral("TASK31-CATALOG"),
+            QStringLiteral("BAR-TASK31-CATALOG"),
+            QStringLiteral("Task31.3 Product"),
+            QStringLiteral("Catalog product"),
+            catalogCategory.value,
+            125,
+            275,
+            10,
+            4,
+            true);
+        check(catalogProduct.success,
+              QStringLiteral("catalog product creation"));
+        ProductRepository catalogProducts;
+        const auto catalogProductRecord =
+            catalogProducts.findById(catalogProduct.value);
+        check(catalogProduct.success &&
+                  catalogProductRecord.success &&
+                  catalogProductRecord.value.sku() ==
+                      QStringLiteral("TASK31-CATALOG") &&
+                  catalogProductRecord.value.categoryId() ==
+                      catalogCategory.value,
+              QStringLiteral("catalog product persistence"));
+        check(catalog.updateProduct(
+                  catalogProduct.value,
+                  QStringLiteral("TASK31-CATALOG-UPD"),
+                  QStringLiteral("BAR-TASK31-CATALOG-UPD"),
+                  QStringLiteral("Task31.3 Updated Product"),
+                  QStringLiteral("Updated catalog product"),
+                  catalogCategory.value,
+                  150,
+                  300,
+                  6,
+                  false).success,
+              QStringLiteral("catalog product update"));
+        const auto updatedCatalogProduct =
+            catalogProducts.findById(catalogProduct.value);
+        check(updatedCatalogProduct.success &&
+                  updatedCatalogProduct.value.sku() ==
+                      QStringLiteral("TASK31-CATALOG-UPD") &&
+                  !updatedCatalogProduct.value.isActive(),
+              QStringLiteral("catalog product update persistence"));
+
+        check(!catalog.createCategory(
+                  QStringLiteral(""),
+                  QStringLiteral("Invalid category")).success,
+              QStringLiteral("catalog invalid category rejected"));
+        check(!catalog.createProduct(
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  catalogCategory.value,
+                  -1,
+                  -1,
+                  -1,
+                  -1).success,
+              QStringLiteral("catalog invalid product rejected"));
+        check(!catalog.createProduct(
+                  QStringLiteral("TASK31-MISSING-CATEGORY"),
+                  QStringLiteral(""),
+                  QStringLiteral("Missing Category"),
+                  QStringLiteral(""),
+                  999999,
+                  100,
+                  200,
+                  0,
+                  1).success,
+              QStringLiteral("catalog missing category rejected"));
+
+        const auto partySupplier = parties.createSupplier(
+            QStringLiteral("Task31.3 Supplier"),
+            QStringLiteral("Party Contact"),
+            QStringLiteral("task31.supplier@example.com"),
+            QStringLiteral("313131"),
+            QStringLiteral("Party Address"),
+            QStringLiteral("TASK31-SUP"),
+            QStringLiteral("Party service supplier"),
+            true);
+        check(partySupplier.success,
+              QStringLiteral("party supplier creation"));
+        SupplierRepository partySuppliers;
+        const auto partySupplierRecord =
+            partySuppliers.findById(partySupplier.value);
+        check(partySupplier.success &&
+                  partySupplierRecord.success &&
+                  partySupplierRecord.value.name() ==
+                      QStringLiteral("Task31.3 Supplier"),
+              QStringLiteral("party supplier persistence"));
+        check(parties.updateSupplier(
+                  partySupplier.value,
+                  QStringLiteral("Task31.3 Updated Supplier"),
+                  QStringLiteral("Updated Contact"),
+                  QStringLiteral("updated.task31.supplier@example.com"),
+                  QStringLiteral("313132"),
+                  QStringLiteral("Updated Address"),
+                  QStringLiteral("TASK31-SUP-UPD"),
+                  QStringLiteral("Updated supplier"),
+                  false).success,
+              QStringLiteral("party supplier update"));
+        const auto updatedPartySupplier =
+            partySuppliers.findById(partySupplier.value);
+        check(updatedPartySupplier.success &&
+                  updatedPartySupplier.value.name() ==
+                      QStringLiteral("Task31.3 Updated Supplier") &&
+                  !updatedPartySupplier.value.isActive(),
+              QStringLiteral("party supplier update persistence"));
+
+        const auto partyCustomer = parties.createCustomer(
+            QStringLiteral("Task31.3 Customer"),
+            QStringLiteral("task31.customer@example.com"),
+            QStringLiteral("313133"),
+            QStringLiteral("Customer Address"),
+            QStringLiteral("TASK31-CUST"),
+            QStringLiteral("Party service customer"),
+            true);
+        check(partyCustomer.success,
+              QStringLiteral("party customer creation"));
+        CustomerRepository partyCustomers;
+        const auto partyCustomerRecord =
+            partyCustomers.findById(partyCustomer.value);
+        check(partyCustomer.success &&
+                  partyCustomerRecord.success &&
+                  partyCustomerRecord.value.name() ==
+                      QStringLiteral("Task31.3 Customer"),
+              QStringLiteral("party customer persistence"));
+        check(parties.updateCustomer(
+                  partyCustomer.value,
+                  QStringLiteral("Task31.3 Updated Customer"),
+                  QStringLiteral("updated.task31.customer@example.com"),
+                  QStringLiteral("313134"),
+                  QStringLiteral("Updated Address"),
+                  QStringLiteral("TASK31-CUST-UPD"),
+                  QStringLiteral("Updated customer"),
+                  false).success,
+              QStringLiteral("party customer update"));
+        const auto updatedPartyCustomer =
+            partyCustomers.findById(partyCustomer.value);
+        check(updatedPartyCustomer.success &&
+                  updatedPartyCustomer.value.name() ==
+                      QStringLiteral("Task31.3 Updated Customer") &&
+                  !updatedPartyCustomer.value.isActive(),
+              QStringLiteral("party customer update persistence"));
+
+        check(!parties.createSupplier(
+                  QStringLiteral("Invalid Party Supplier"),
+                  QStringLiteral(""),
+                  QStringLiteral("invalid-email"),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("")).success,
+              QStringLiteral("party invalid supplier email rejected"));
+        check(!parties.createCustomer(
+                  QStringLiteral(""),
+                  QStringLiteral("invalid-email"),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("")).success,
+              QStringLiteral("party invalid customer data rejected"));
+
+        inventoryAuthorization.clearSession();
+        check(!catalog.createCategory(
+                  QStringLiteral("Task31.3 Logout Category"),
+                  QStringLiteral("Denied")).success,
+              QStringLiteral("catalog logout mutation denied"));
+        check(!parties.createCustomer(
+                  QStringLiteral("Task31.3 Logout Customer"),
+                  QStringLiteral("logout@example.com"),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("")).success,
+              QStringLiteral("party logout mutation denied"));
+
+        AuthorizationService settingsAuthorization;
+        const auto settingsAdminLogin = firstAdministratorLogin;
+        check(settingsAdminLogin.success &&
+                  settingsAuthorization.establishSession(
+                      settingsAdminLogin.value).success,
+              QStringLiteral("settings administrator session"));
+
+        ApplicationSettingsService settings(settingsAuthorization);
+        check(settings.createSetting(
+                  QStringLiteral("task31.5.string"),
+                  QStringLiteral("enabled"),
+                  QStringLiteral("STRING"),
+                  QStringLiteral("Task31.5 setting")).success,
+              QStringLiteral("settings create"));
+        check(settings.upsertSetting(
+                  QStringLiteral("task31.5.string"),
+                  QStringLiteral("disabled"),
+                  QStringLiteral("STRING"),
+                  QStringLiteral("Updated Task31.5 setting")).success,
+              QStringLiteral("settings upsert"));
+        const auto settingRecord =
+            settings.getSetting(QStringLiteral("task31.5.string"));
+        check(settingRecord.success &&
+                  settingRecord.value.value() == QStringLiteral("disabled") &&
+                  settingRecord.value.valueType() == QStringLiteral("STRING") &&
+                  settingRecord.value.updatedBy() ==
+                      settingsAdminLogin.value.id(),
+              QStringLiteral("settings persistence and actor attribution"));
+        check(settings.updateSetting(
+                  QStringLiteral("task31.5.string"),
+                  QStringLiteral("enabled"),
+                  QStringLiteral("STRING"),
+                  QStringLiteral("Final Task31.5 setting")).success,
+              QStringLiteral("settings update"));
+        check(settings.getAllSettings().success &&
+                  settings.getAllSettings().value.size() >= 1,
+              QStringLiteral("settings list retrieval"));
+        check(!settings.upsertSetting(
+                  QStringLiteral("task31.5.invalid"),
+                  QStringLiteral("not-an-integer"),
+                  QStringLiteral("INTEGER"),
+                  QStringLiteral("Invalid setting")).success,
+              QStringLiteral("settings invalid INTEGER rejected"));
+        check(!settings.upsertSetting(
+                  QStringLiteral("task31.5.invalid-json"),
+                  QStringLiteral("{bad"),
+                  QStringLiteral("JSON"),
+                  QStringLiteral("Invalid JSON")).success,
+              QStringLiteral("settings invalid JSON rejected"));
+
+        settingsAuthorization.clearSession();
+        check(!settings.createSetting(
+                  QStringLiteral("task31.5.logout"),
+                  QStringLiteral("denied"),
+                  QStringLiteral("STRING"),
+                  QStringLiteral("Logout setting")).success,
+              QStringLiteral("settings logout mutation denied"));
+
+        check(settingsAuthorization.establishSession(
+                  settingsAdminLogin.value).success,
+              QStringLiteral("settings administrator reestablished"));
+
+        AuditService audits(settingsAuthorization);
+        const int auditCountBefore =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM audit_logs"));
+        const auto auditEvent =
+            audits.recordEvent(
+                QStringLiteral("TASK31.5.TEST"),
+                QStringLiteral("SETTINGS"),
+                0,
+                QStringLiteral(""),
+                QStringLiteral("enabled"),
+                QStringLiteral("Task31.5 audit event"));
+        check(auditEvent.success,
+              QStringLiteral("audit service event recording"));
+        const auto auditHistory = audits.findAll();
+        check(auditHistory.success &&
+                  scalar(QStringLiteral("SELECT COUNT(*) FROM audit_logs")) ==
+                      auditCountBefore + 1,
+              QStringLiteral("audit service history and no duplicate event"));
+        const auto auditByAction =
+            audits.findByAction(QStringLiteral("TASK31.5.TEST"));
+        check(auditByAction.success &&
+                  auditByAction.value.size() == 1 &&
+                  auditByAction.value.front().userId() ==
+                      settingsAdminLogin.value.id(),
+              QStringLiteral("audit actor attribution and action filter"));
+        const auto auditByEntity =
+            audits.findByEntity(QStringLiteral("SETTINGS"), 0);
+        check(auditByEntity.success &&
+                  auditByEntity.value.size() >= 1,
+              QStringLiteral("audit entity filter"));
+        const auto auditByUser =
+            audits.findByUser(settingsAdminLogin.value.id());
+        check(auditByUser.success &&
+                  auditByUser.value.size() >= 1,
+              QStringLiteral("audit user filter"));
+        const auto auditByDate =
+            audits.findByDateRange(
+                QStringLiteral("2020-01-01"),
+                QStringLiteral("2099-12-31"));
+        check(auditByDate.success &&
+                  auditByDate.value.size() >= 1,
+              QStringLiteral("audit date range filter"));
+
+        QSqlQuery auditAppend(fixture.connection());
+        check(!auditAppend.exec(
+                  QStringLiteral("UPDATE audit_logs "
+                                 "SET action='CHANGED' "
+                                 "WHERE id=") +
+                  QString::number(auditEvent.value)),
+              QStringLiteral("audit service update trigger rejected"));
+        check(!auditAppend.exec(
+                  QStringLiteral("DELETE FROM audit_logs "
+                                 "WHERE id=") +
+                  QString::number(auditEvent.value)),
+              QStringLiteral("audit service delete trigger rejected"));
+        const auto preservedAudit =
+            AuditLogRepository().findById(auditEvent.value);
+        check(preservedAudit.success &&
+                  preservedAudit.value.action() ==
+                      QStringLiteral("TASK31.5.TEST"),
+              QStringLiteral("audit append-only record preserved"));
+
+        settingsAuthorization.clearSession();
+        check(!audits.findAll().success,
+              QStringLiteral("audit history logout access denied"));
+        check(!audits.recordEvent(
+                  QStringLiteral("TASK31.5.UNAUTHORIZED"),
+                  QStringLiteral("SETTINGS"),
+                  0,
+                  QStringLiteral(""),
+                  QStringLiteral(""),
+                  QStringLiteral("Unauthorized audit")).success,
+              QStringLiteral("audit unauthenticated recording denied"));
+
+        std::vector<Migration> registered = integrationMigrations();
+        check(registered.size() == 13,
+              QStringLiteral("migration registration count 12"));
+        std::vector<int> migrationVersions;
+        for (const Migration& migration : registered) {
+            migrationVersions.push_back(migration.version);
+        }
+        std::sort(migrationVersions.begin(), migrationVersions.end());
+        bool migrationVersionsValid = true;
+        for (std::size_t i = 0; i < migrationVersions.size(); ++i) {
+            if (migrationVersions[i] != static_cast<int>(i + 1)) {
+                migrationVersionsValid = false;
+            }
+        }
+        check(migrationVersionsValid,
+              QStringLiteral("migration versions ordered 1 through 13"));
+        check(fixture.migrations().isMigrationApplied(12),
+              QStringLiteral("migration 12 recorded"));
+        check(fixture.migrations().isMigrationApplied(13),
+              QStringLiteral("migration 13 recorded"));
+        check(fixture.migrations().currentVersion() == 13,
+              QStringLiteral("migration current version 13"));
+
+        const int roleCountBeforeReplay =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM roles"));
+        const int userCountBeforeReplay =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM users"));
+        const int categoryCountBeforeReplay =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM categories"));
+        const int productCountBeforeReplay =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM products"));
+        const int settingCountBeforeReplay =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM application_settings"));
+        const int auditCountBeforeReplay =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM audit_logs"));
+        const int migrationCountBeforeReplay =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM schema_migrations"));
+        check(fixture.migrations().applyMigrations(registered),
+              QStringLiteral("post-workflow migration replay succeeds"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM schema_migrations")) ==
+                  migrationCountBeforeReplay &&
+                  migrationCountBeforeReplay == 13,
+              QStringLiteral("post-workflow replay has no duplicate migrations"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM roles")) ==
+                  roleCountBeforeReplay,
+              QStringLiteral("migration replay preserves roles"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM users")) ==
+                  userCountBeforeReplay,
+              QStringLiteral("migration replay preserves users"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM categories")) ==
+                  categoryCountBeforeReplay,
+              QStringLiteral("migration replay preserves categories"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM products")) ==
+                  productCountBeforeReplay,
+              QStringLiteral("migration replay preserves products"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM application_settings")) ==
+                  settingCountBeforeReplay,
+              QStringLiteral("migration replay preserves settings"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM audit_logs")) ==
+                  auditCountBeforeReplay,
+              QStringLiteral("migration replay preserves audit records"));
+        check(fixture.migrations().pendingMigrations(registered).empty(),
+              QStringLiteral("no migrations pending after replay"));
+
+        const Migration failureMigration{
+            99,
+            QStringLiteral("task30_test_failure_recovery"),
+            {
+                QStringLiteral(
+                    "CREATE TABLE task30_migration_rollback_test("
+                    "id INTEGER PRIMARY KEY);"),
+                QStringLiteral(
+                    "CREATE TABLE task30_migration_invalid_statement("
+                    "value INTEGER NOT NULL CHECK (value > 0));"),
+                QStringLiteral(
+                    "INSERT INTO task30_migration_invalid_statement(value)"
+                    " VALUES(0);")
+            }
+        };
+        std::vector<Migration> failureList = registered;
+        failureList.push_back(failureMigration);
+        check(!fixture.migrations().applyMigrations(failureList),
+              QStringLiteral("artificial migration failure detected"));
+        check(!tableExists(QStringLiteral("task30_migration_rollback_test")),
+              QStringLiteral("failed migration create rolled back"));
+        check(!tableExists(QStringLiteral("task30_migration_invalid_statement")),
+              QStringLiteral("failed migration invalid insert table rolled back"));
+        check(!fixture.migrations().isMigrationApplied(99),
+              QStringLiteral("failed migration not recorded"));
+        check(fixture.migrations().applyMigrations(registered),
+              QStringLiteral("valid migration recovery succeeds"));
+        check(fixture.migrations().currentVersion() == 13,
+              QStringLiteral("recovery leaves migration version 12"));
+
+        QSqlQuery invalidUserInsert(fixture.connection());
+        check(!invalidUserInsert.exec(QStringLiteral(
+                  "INSERT INTO users(full_name,email,password_hash,password_salt,"
+                  "role_id,is_active) VALUES("
+                  "'Invalid Foreign User','invalid.fk.user@example.com',"
+                  "'hash','salt',999999,1);")),
+              QStringLiteral("invalid foreign-key user insert rejected"));
+        QSqlQuery invalidUserUpdate(fixture.connection());
+        check(!invalidUserUpdate.exec(
+                  QStringLiteral("UPDATE users SET role_id=999999 WHERE id=") +
+                  QString::number(workflowUser.value)),
+              QStringLiteral("invalid foreign-key user update rejected"));
+        QSqlQuery invalidProductInsert(fixture.connection());
+        check(!invalidProductInsert.exec(QStringLiteral(
+                  "INSERT INTO products(sku,name,category_id,"
+                  "purchase_price_minor,selling_price_minor,"
+                  "stock_quantity,low_stock_threshold,is_active) "
+                  "VALUES('TASK30-ORPHAN','Orphan Product',999999,"
+                  "100,200,0,0,1);")),
+              QStringLiteral("invalid foreign-key product insert rejected"));
+        check(!workflowCategories.deleteCategory(workflowCategory.value).success,
+              QStringLiteral("category deletion rejected while product exists"));
+        check(workflowCategories.findById(workflowCategory.value).success,
+              QStringLiteral("referenced category remains"));
+        check(!users.deleteUser(workflowUser.value).success,
+              QStringLiteral("workflow user deletion rejected while referenced"));
+        check(users.findById(workflowUser.value).success,
+              QStringLiteral("referenced workflow user remains"));
+
+        QSqlQuery foreignKeyCheck(fixture.connection());
+        check(foreignKeyCheck.exec(QStringLiteral("PRAGMA foreign_key_check")) &&
+                  !foreignKeyCheck.next(),
+              QStringLiteral("foreign_key_check returns no violations"));
+
+        const QStringList requiredTables = {
+            QStringLiteral("schema_migrations"),
+            QStringLiteral("roles"),
+            QStringLiteral("users"),
+            QStringLiteral("categories"),
+            QStringLiteral("products"),
+            QStringLiteral("suppliers"),
+            QStringLiteral("customers"),
+            QStringLiteral("purchases"),
+            QStringLiteral("purchase_items"),
+            QStringLiteral("sales"),
+            QStringLiteral("sale_items"),
+            QStringLiteral("payments"),
+            QStringLiteral("refunds"),
+            QStringLiteral("sales_returns"),
+            QStringLiteral("sales_return_items"),
+            QStringLiteral("purchase_returns"),
+            QStringLiteral("purchase_return_items"),
+            QStringLiteral("invoices"),
+            QStringLiteral("invoice_items"),
+            QStringLiteral("credit_notes"),
+            QStringLiteral("credit_note_items"),
+            QStringLiteral("inventory_movements"),
+            QStringLiteral("stock_adjustment_requests"),
+            QStringLiteral("audit_logs"),
+            QStringLiteral("application_settings")
+        };
+        for (const QString& tableName : requiredTables) {
+            check(tableExists(tableName),
+                  QStringLiteral("required table available: ") + tableName);
+        }
+
+        const QStringList requiredIndexes = {
+            QStringLiteral("idx_users_role_id"),
+            QStringLiteral("idx_products_category_id"),
+            QStringLiteral("idx_payments_sale_id"),
+            QStringLiteral("idx_refunds_original_payment_id"),
+            QStringLiteral("idx_invoices_sale_id"),
+            QStringLiteral("idx_credit_notes_invoice_id"),
+            QStringLiteral("idx_inventory_movements_product_id"),
+            QStringLiteral("idx_audit_logs_user_id"),
+            QStringLiteral("idx_application_settings_updated_by")
+        };
+        for (const QString& indexName : requiredIndexes) {
+            QSqlQuery indexQuery(fixture.connection());
+            indexQuery.prepare(QStringLiteral(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type='index' AND name=:name LIMIT 1;"));
+            indexQuery.bindValue(QStringLiteral(":name"), indexName);
+            check(indexQuery.exec() && indexQuery.next(),
+                  QStringLiteral("required index available: ") + indexName);
+        }
+
+        const QStringList requiredTriggers = {
+            QStringLiteral("trg_audit_logs_prevent_update"),
+            QStringLiteral("trg_audit_logs_prevent_delete"),
+            QStringLiteral("trg_audit_logs_sensitive_content_check"),
+            QStringLiteral("trg_inventory_validate_movement"),
+            QStringLiteral("trg_inventory_prevent_movement_update"),
+            QStringLiteral("trg_inventory_prevent_movement_delete"),
+            QStringLiteral("trg_credit_note_items_quantity_limit"),
+            QStringLiteral("trg_application_settings_validate_value"),
+            QStringLiteral("trg_application_settings_validate_update"),
+            QStringLiteral("trg_application_settings_touch_updated_at")
+        };
+        for (const QString& triggerName : requiredTriggers) {
+            QSqlQuery triggerQuery(fixture.connection());
+            triggerQuery.prepare(QStringLiteral(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type='trigger' AND name=:name LIMIT 1;"));
+            triggerQuery.bindValue(QStringLiteral(":name"), triggerName);
+            check(triggerQuery.exec() && triggerQuery.next(),
+                  QStringLiteral("required trigger available: ") + triggerName);
+        }
+
+        QSqlQuery finalIntegrity(fixture.connection());
+        check(finalIntegrity.exec(QStringLiteral("PRAGMA integrity_check;")) &&
+                  finalIntegrity.next() &&
+                  finalIntegrity.value(0).toString() ==
+                      QStringLiteral("ok"),
+              QStringLiteral("SQLite integrity check is ok"));
+        check(fixture.migrations().pendingMigrations(registered).empty(),
+              QStringLiteral("final migration replay has no pending migrations"));
+
+        check(categories.deleteCategory(productCategoryId).success,
+              QStringLiteral("product category cleanup"));
+    }
+
+    check(!QFileInfo(completedDatabasePath).exists(),
+          QStringLiteral("temporary database cleanup"));
+
+    check(!QSqlDatabase::contains(QStringLiteral("smartstock")),
+          QStringLiteral("Qt SQL named connection removed"));
+
+    std::fprintf(
+        stdout,
+        "Checks passed: %d, failed: %d\n",
+        passed,
+        failed);
+    return failed == 0 ? 0 : 1;
+}

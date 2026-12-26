@@ -13,10 +13,21 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Sql)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Sql Network)
 
-add_executable(SmartStock
-    src/main.cpp
+add_library(SmartStockCore STATIC
+    src/services/AuthenticationService.cpp
+    src/services/TradeService.cpp
+    src/services/DocumentService.cpp
+    src/services/ReturnService.cpp
+    src/services/AuthorizationService.cpp
+    src/services/InventoryService.cpp
+    src/services/CatalogService.cpp
+    src/services/PartyService.cpp
+    src/services/AccountService.cpp
+    src/services/ApplicationSettingsService.cpp
+    src/services/AuditService.cpp
+    src/repositories/AuditRepository.cpp
     src/database/DatabaseManager.cpp
     src/database/MigrationManager.cpp
     src/models/Role.cpp
@@ -35,6 +46,13 @@ add_executable(SmartStock
     src/models/SalesReturnItem.cpp
     src/models/PurchaseReturn.cpp
     src/models/PurchaseReturnItem.cpp
+    src/models/Invoice.cpp
+    src/models/InvoiceItem.cpp
+    src/models/CreditNote.cpp
+    src/models/CreditNoteItem.cpp
+    src/models/InventoryMovement.cpp
+    src/models/AuditLog.cpp
+    src/models/ApplicationSetting.cpp
     src/repositories/RoleRepository.cpp
     src/repositories/UserRepository.cpp
     src/repositories/CategoryRepository.cpp
@@ -47,6 +65,11 @@ add_executable(SmartStock
     src/repositories/RefundRepository.cpp
     src/repositories/SalesReturnRepository.cpp
     src/repositories/PurchaseReturnRepository.cpp
+    src/repositories/InvoiceRepository.cpp
+    src/repositories/CreditNoteRepository.cpp
+    src/repositories/InventoryRepository.cpp
+    src/repositories/AuditLogRepository.cpp
+    src/repositories/ApplicationSettingsRepository.cpp
     src/database/migrations/RolesAndUsersMigration.cpp
     src/database/migrations/CategoriesAndProductsMigration.cpp
     src/database/migrations/SuppliersAndCustomersMigration.cpp
@@ -58,16 +81,33 @@ add_executable(SmartStock
     src/database/migrations/InventoryMovementsMigration.cpp
     src/database/migrations/AuditLogsAndApplicationSettingsMigration.cpp
     src/database/migrations/InventoryIntegrityMigration.cpp
+    src/database/migrations/ApplicationSettingsValidationMigration.cpp
+    src/database/migrations/CreditQuantityIntegrityMigration.cpp
 )
 
-target_include_directories(SmartStock PRIVATE
+target_include_directories(SmartStockCore PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-target_link_libraries(SmartStock PRIVATE
+target_link_libraries(SmartStockCore PUBLIC
     Qt6::Widgets
     Qt6::Sql
+    Qt6::Network
 )
+
+add_executable(SmartStock src/main.cpp src/ui/LoginDialog.cpp src/ui/MainWindow.cpp src/ui/TradeDialog.cpp src/ui/ReturnDialog.cpp src/ui/CreditDialog.cpp)
+target_link_libraries(SmartStock PRIVATE SmartStockCore)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(SmartStockCoreTests tests/CoreTests.cpp)
+    target_link_libraries(SmartStockCoreTests PRIVATE SmartStockCore)
+    add_test(NAME SmartStockCoreTests COMMAND SmartStockCoreTests)
+
+    add_executable(RepositoryIntegrationTests tests/RepositoryIntegrationTests.cpp)
+    target_link_libraries(RepositoryIntegrationTests PRIVATE SmartStockCore)
+    add_test(NAME RepositoryIntegrationTests COMMAND RepositoryIntegrationTests)
+endif()
 
 target_compile_definitions(SmartStock PRIVATE
     SMARTSTOCK_VERSION="${PROJECT_VERSION}"

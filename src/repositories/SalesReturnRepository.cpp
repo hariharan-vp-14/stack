@@ -1,3 +1,4 @@
+#include "smartstock/database/RepositorySavepoint.h"
 #include "smartstock/repositories/SalesReturnRepository.h"
 #include <QDateTime>
 #include <QVariant>
@@ -21,7 +22,7 @@ bool SalesReturnRepository::validateStatus(const QString& status, QString& error
 
 QString SalesReturnRepository::rollbackFailure(QSqlDatabase& database, const QString& operationError) const
 {
-    if(!database.rollback()) return operationError+" Rollback failed: "+database.lastError().text();
+    QString error; if(!rollbackRepositorySavepoint(database,error)) return operationError+" Rollback failed: "+error;
     return operationError;
 }
 
@@ -60,7 +61,7 @@ RepositoryResult<int> SalesReturnRepository::createSalesReturn(const QString& re
     int customer=sale.value(0).isNull()?0:sale.value(0).toInt();
     QSqlQuery user(d); user.prepare("SELECT 1 FROM users WHERE id=:id"); user.bindValue(":id",createdBy);
     if(!user.exec()||!user.next()) return RepositoryResult<int>::failureResult("The referenced user does not exist.");
-    if(!d.transaction()) return RepositoryResult<int>::failureResult("Failed to start sales return transaction.");
+    if(!beginRepositorySavepoint(d)) return RepositoryResult<int>::failureResult("Failed to start sales return transaction.");
     QSqlQuery q(d);
     q.prepare("INSERT INTO sales_returns(reference_number,sale_id,customer_id,created_by,return_date,expires_at,status,subtotal_minor,tax_minor,discount_minor,total_minor,reason,notes) "
               "VALUES(:ref,:sale,:customer,:user,:date,:expires,:status,:subtotal,:tax,:discount,:total,:reason,:notes)");
@@ -71,7 +72,7 @@ RepositoryResult<int> SalesReturnRepository::createSalesReturn(const QString& re
     q.bindValue(":discount",discount); q.bindValue(":total",total);
     q.bindValue(":reason",reason.trimmed().isEmpty()?QVariant():reason.trimmed()); q.bindValue(":notes",notes.trimmed().isEmpty()?QVariant():notes.trimmed());
     if(!q.exec()){QString x=q.lastError().text(); if(x.contains("UNIQUE",Qt::CaseInsensitive))x="A sales return with that reference number already exists."; return RepositoryResult<int>::failureResult(rollbackFailure(d,x));}
-    if(!d.commit()) return RepositoryResult<int>::failureResult(rollbackFailure(d,"Failed to commit sales return transaction."));
+    if(!releaseRepositorySavepoint(d)) return RepositoryResult<int>::failureResult(rollbackFailure(d,"Failed to commit sales return transaction."));
     return RepositoryResult<int>::successResult(q.lastInsertId().toInt());
 }
 
@@ -150,12 +151,12 @@ RepositoryResult<void> SalesReturnRepository::updateSalesReturn(int id,const QSt
                 "Sales return customer does not match the original sale.");
         }
     }
-    if(!d.transaction())return RepositoryResult<void>::failureResult("Failed to start sales return update transaction.");
+    if(!beginRepositorySavepoint(d))return RepositoryResult<void>::failureResult("Failed to start sales return update transaction.");
     QSqlQuery q(d);q.prepare("UPDATE sales_returns SET reference_number=:ref,customer_id=:customer,return_date=:date,expires_at=:expires,status=:status,subtotal_minor=:subtotal,tax_minor=:tax,discount_minor=:discount,total_minor=:total,reason=:reason,notes=:notes,updated_at=:updated WHERE id=:id");
     q.bindValue(":ref",ref.trimmed());q.bindValue(":customer",customerId<=0?QVariant():QVariant(customerId));q.bindValue(":date",date.trimmed());q.bindValue(":expires",expires.trimmed().isEmpty()?QVariant():expires.trimmed());q.bindValue(":status",status.trimmed().toUpper());q.bindValue(":subtotal",subtotal);q.bindValue(":tax",tax);q.bindValue(":discount",discount);q.bindValue(":total",total);q.bindValue(":reason",reason.trimmed().isEmpty()?QVariant():reason.trimmed());q.bindValue(":notes",notes.trimmed().isEmpty()?QVariant():notes.trimmed());q.bindValue(":updated",QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));q.bindValue(":id",id);
     if(!q.exec())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to update sales return: "+q.lastError().text()));
     if(q.numRowsAffected()!=1)return RepositoryResult<void>::failureResult(rollbackFailure(d,"Sales return was not found."));
-    if(!d.commit())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit sales return update transaction."));
+    if(!releaseRepositorySavepoint(d))return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit sales return update transaction."));
     return RepositoryResult<void>::successResult();
 }
 
@@ -166,11 +167,11 @@ RepositoryResult<int> SalesReturnRepository::addSalesReturnItem(int returnId,int
     QSqlQuery si(d);si.prepare("SELECT product_id,unit_selling_price_minor,sale_id FROM sale_items WHERE id=:id");si.bindValue(":id",saleItemId);if(!si.exec()||!si.next())return RepositoryResult<int>::failureResult("The referenced sale item does not exist.");if(si.value(1).toLongLong()!=unitSellingPriceMinor)return RepositoryResult<int>::failureResult("Sales return unit price does not match the original sale item.");
     QSqlQuery sr(d);sr.prepare("SELECT status,tax_minor,discount_minor,sale_id FROM sales_returns WHERE id=:id");sr.bindValue(":id",returnId);if(!sr.exec()||!sr.next())return RepositoryResult<int>::failureResult("Sales return was not found.");if(sr.value(0).toString()!="DRAFT")return RepositoryResult<int>::failureResult("Sales return items require a DRAFT return.");if(sr.value(3).toInt()!=si.value(2).toInt())return RepositoryResult<int>::failureResult("Sales return does not match the original sale.");
     qlonglong tax=sr.value(1).toLongLong(),headerDiscount=sr.value(2).toLongLong(),line=quantity*unitSellingPriceMinor-discount;
-    if(!d.transaction())return RepositoryResult<int>::failureResult("Failed to start sales return item transaction.");
+    if(!beginRepositorySavepoint(d))return RepositoryResult<int>::failureResult("Failed to start sales return item transaction.");
     QSqlQuery q(d);q.prepare("INSERT INTO sales_return_items(sales_return_id,sale_item_id,product_id,quantity,unit_selling_price_minor,tax_rate_basis_points,discount_minor,line_total_minor) VALUES(:return,:saleitem,:product,:quantity,:unit,:tax,:discount,:line)");
     q.bindValue(":return",returnId);q.bindValue(":saleitem",saleItemId);q.bindValue(":product",si.value(0).toInt());q.bindValue(":quantity",quantity);q.bindValue(":unit",unitSellingPriceMinor);q.bindValue(":tax",taxRate);q.bindValue(":discount",discount);q.bindValue(":line",line);
     if(!q.exec())return RepositoryResult<int>::failureResult(rollbackFailure(d,"Failed to add sales return item: "+q.lastError().text()));
-    RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<int>::failureResult(rollbackFailure(d,r.error));if(!d.commit())return RepositoryResult<int>::failureResult(rollbackFailure(d,"Failed to commit sales return item transaction."));
+    RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<int>::failureResult(rollbackFailure(d,r.error));if(!releaseRepositorySavepoint(d))return RepositoryResult<int>::failureResult(rollbackFailure(d,"Failed to commit sales return item transaction."));
     return RepositoryResult<int>::successResult(q.lastInsertId().toInt());
 }
 
@@ -182,11 +183,11 @@ RepositoryResult<void> SalesReturnRepository::updateSalesReturnItem(int itemId,i
     QSqlQuery x(d);x.prepare("SELECT sri.sales_return_id,sr.status,sr.tax_minor,sr.discount_minor,sr.sale_id FROM sales_return_items sri JOIN sales_returns sr ON sr.id=sri.sales_return_id WHERE sri.id=:id");x.bindValue(":id",itemId);if(!x.exec()||!x.next())return RepositoryResult<void>::failureResult("Sales return item was not found.");if(x.value(1).toString()!="DRAFT")return RepositoryResult<void>::failureResult("Sales return items can only be changed in DRAFT.");
     if(si.value(2).toInt()!=x.value(4).toInt())return RepositoryResult<void>::failureResult("Sales return item does not match the original sale.");
     int returnId=x.value(0).toInt();qlonglong tax=x.value(2).toLongLong(),headerDiscount=x.value(3).toLongLong();
-    if(!d.transaction())return RepositoryResult<void>::failureResult("Failed to start sales return item update transaction.");
+    if(!beginRepositorySavepoint(d))return RepositoryResult<void>::failureResult("Failed to start sales return item update transaction.");
     QSqlQuery u(d);u.prepare("UPDATE sales_return_items SET sale_item_id=:saleitem,product_id=:product,quantity=:quantity,unit_selling_price_minor=:unit,tax_rate_basis_points=:tax,discount_minor=:discount,line_total_minor=:line WHERE id=:id");u.bindValue(":saleitem",saleItemId);u.bindValue(":product",si.value(0).toInt());u.bindValue(":quantity",quantity);u.bindValue(":unit",unitSellingPriceMinor);u.bindValue(":tax",taxRate);u.bindValue(":discount",discount);u.bindValue(":line",quantity*unitSellingPriceMinor-discount);u.bindValue(":id",itemId);
     if(!u.exec())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to update sales return item: "+u.lastError().text()));
     if(u.numRowsAffected()!=1)return RepositoryResult<void>::failureResult(rollbackFailure(d,"Sales return item was not found."));
-    RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<void>::failureResult(rollbackFailure(d,r.error));if(!d.commit())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit sales return item update transaction."));
+    RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<void>::failureResult(rollbackFailure(d,r.error));if(!releaseRepositorySavepoint(d))return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit sales return item update transaction."));
     return RepositoryResult<void>::successResult();
 }
 
@@ -194,11 +195,11 @@ RepositoryResult<void> SalesReturnRepository::removeSalesReturnItem(int itemId)
 {
     if(itemId<=0)return RepositoryResult<void>::failureResult("Sales return item ID must be greater than zero.");
     QSqlDatabase d=QSqlDatabase::database(m_connectionName,false);QSqlQuery x(d);x.prepare("SELECT sri.sales_return_id,sr.status,sr.tax_minor,sr.discount_minor FROM sales_return_items sri JOIN sales_returns sr ON sr.id=sri.sales_return_id WHERE sri.id=:id");x.bindValue(":id",itemId);if(!x.exec()||!x.next())return RepositoryResult<void>::failureResult("Sales return item was not found.");if(x.value(1).toString()!="DRAFT")return RepositoryResult<void>::failureResult("Sales return items can only be removed in DRAFT.");int returnId=x.value(0).toInt();qlonglong tax=x.value(2).toLongLong(),headerDiscount=x.value(3).toLongLong();
-    if(!d.transaction())return RepositoryResult<void>::failureResult("Failed to start sales return item removal transaction.");
+    if(!beginRepositorySavepoint(d))return RepositoryResult<void>::failureResult("Failed to start sales return item removal transaction.");
     QSqlQuery u(d);u.prepare("DELETE FROM sales_return_items WHERE id=:id");u.bindValue(":id",itemId);
     if(!u.exec())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to remove sales return item: "+u.lastError().text()));
     if(u.numRowsAffected()!=1)return RepositoryResult<void>::failureResult(rollbackFailure(d,"Sales return item was not found."));
-    RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<void>::failureResult(rollbackFailure(d,r.error));if(!d.commit())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit sales return item removal transaction."));
+    RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<void>::failureResult(rollbackFailure(d,r.error));if(!releaseRepositorySavepoint(d))return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit sales return item removal transaction."));
     return RepositoryResult<void>::successResult();
 }
 
@@ -206,11 +207,11 @@ RepositoryResult<void> SalesReturnRepository::deleteSalesReturn(int id)
 {
     if(id<=0)return RepositoryResult<void>::failureResult("Sales return ID must be greater than zero.");
     QSqlDatabase d=QSqlDatabase::database(m_connectionName,false);QSqlQuery s(d);s.prepare("SELECT status FROM sales_returns WHERE id=:id");s.bindValue(":id",id);if(!s.exec()||!s.next())return RepositoryResult<void>::failureResult("Sales return was not found.");if(s.value(0).toString()!="DRAFT")return RepositoryResult<void>::failureResult("Only DRAFT sales returns can be deleted.");
-    if(!d.transaction())return RepositoryResult<void>::failureResult("Failed to start sales return deletion transaction.");
+    if(!beginRepositorySavepoint(d))return RepositoryResult<void>::failureResult("Failed to start sales return deletion transaction.");
     QSqlQuery u(d);u.prepare("DELETE FROM sales_returns WHERE id=:id");u.bindValue(":id",id);
     if(!u.exec())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to delete sales return: "+u.lastError().text()));
     if(u.numRowsAffected()!=1)return RepositoryResult<void>::failureResult(rollbackFailure(d,"Sales return was not found."));
-    if(!d.commit())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit sales return deletion transaction."));
+    if(!releaseRepositorySavepoint(d))return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit sales return deletion transaction."));
     return RepositoryResult<void>::successResult();
 }
 

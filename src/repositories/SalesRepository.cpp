@@ -1,3 +1,4 @@
+#include "smartstock/database/RepositorySavepoint.h"
 #include "smartstock/repositories/SalesRepository.h"
 
 #include <QDateTime>
@@ -75,7 +76,7 @@ RepositoryResult<int> SalesRepository::createSale(
     if (!user.value) return RepositoryResult<int>::failureResult(
         QStringLiteral("The referenced user does not exist."));
 
-    if (!database.transaction()) {
+    if (!beginRepositorySavepoint(database)) {
         return RepositoryResult<int>::failureResult(
             QStringLiteral("Failed to start sale transaction."));
     }
@@ -118,7 +119,7 @@ RepositoryResult<int> SalesRepository::createSale(
                 operationError);
         return RepositoryResult<int>::failureResult(rollbackError);
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         const QString rollbackError =
             rollbackFailure(database,
                 QStringLiteral("Failed to commit sale transaction."));
@@ -320,7 +321,7 @@ RepositoryResult<void> SalesRepository::updateSale(
         if (!customer.value) return RepositoryResult<void>::failureResult(
             QStringLiteral("The referenced customer does not exist."));
     }
-    if (!database.transaction()) {
+    if (!beginRepositorySavepoint(database)) {
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Failed to start sale update transaction."));
     }
@@ -363,7 +364,7 @@ RepositoryResult<void> SalesRepository::updateSale(
             rollbackFailure(database,
                 QStringLiteral("Sale was not found.")));
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         return RepositoryResult<void>::failureResult(
             rollbackFailure(database,
                 QStringLiteral("Failed to commit sale update transaction.")));
@@ -438,7 +439,7 @@ RepositoryResult<int> SalesRepository::addSaleItem(
         static_cast<qlonglong>(quantity) * unitSellingPriceMinor -
         discountMinor;
 
-    if (!database.transaction()) {
+    if (!beginRepositorySavepoint(database)) {
         return RepositoryResult<int>::failureResult(
             QStringLiteral("Failed to start sale item transaction."));
     }
@@ -471,7 +472,7 @@ RepositoryResult<int> SalesRepository::addSaleItem(
         return RepositoryResult<int>::failureResult(
             rollbackFailure(database, totals.error));
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         return RepositoryResult<int>::failureResult(
             rollbackFailure(database,
                 QStringLiteral("Failed to commit sale item transaction.")));
@@ -534,7 +535,7 @@ RepositoryResult<void> SalesRepository::updateSaleItem(
         static_cast<qlonglong>(quantity) * unitSellingPriceMinor -
         discountMinor;
 
-    if (!database.transaction()) {
+    if (!beginRepositorySavepoint(database)) {
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Failed to start sale item update transaction."));
     }
@@ -569,7 +570,7 @@ RepositoryResult<void> SalesRepository::updateSaleItem(
         return RepositoryResult<void>::failureResult(
             rollbackFailure(database, totals.error));
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         return RepositoryResult<void>::failureResult(
             rollbackFailure(database,
                 QStringLiteral("Failed to commit sale item update transaction.")));
@@ -604,7 +605,7 @@ RepositoryResult<void> SalesRepository::removeSaleItem(int itemId)
     const qlonglong taxMinor = header.value(0).toLongLong();
     const qlonglong saleDiscountMinor = header.value(1).toLongLong();
 
-    if (!database.transaction()) {
+    if (!beginRepositorySavepoint(database)) {
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Failed to start sale item removal transaction."));
     }
@@ -630,7 +631,7 @@ RepositoryResult<void> SalesRepository::removeSaleItem(int itemId)
         return RepositoryResult<void>::failureResult(
             rollbackFailure(database, totals.error));
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         return RepositoryResult<void>::failureResult(
             rollbackFailure(database,
                 QStringLiteral("Failed to commit sale item removal transaction.")));
@@ -666,7 +667,7 @@ RepositoryResult<void> SalesRepository::deleteSale(int id)
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Only DRAFT sales can be deleted."));
     }
-    if (!database.transaction()) {
+    if (!beginRepositorySavepoint(database)) {
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Failed to start sale deletion transaction."));
     }
@@ -684,7 +685,7 @@ RepositoryResult<void> SalesRepository::deleteSale(int id)
             rollbackFailure(database,
                 QStringLiteral("Sale was not found.")));
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         return RepositoryResult<void>::failureResult(
             rollbackFailure(database,
                 QStringLiteral("Failed to commit sale deletion transaction.")));
@@ -711,9 +712,10 @@ QString SalesRepository::rollbackFailure(
     QSqlDatabase& database,
     const QString& operationError) const
 {
-    if (!database.rollback()) {
+    QString rollbackError;
+    if (!rollbackRepositorySavepoint(database, rollbackError)) {
         return QStringLiteral("%1 Rollback failed: %2")
-            .arg(operationError, database.lastError().text());
+            .arg(operationError, rollbackError);
     }
     return operationError;
 }

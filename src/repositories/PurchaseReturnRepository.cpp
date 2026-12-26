@@ -1,3 +1,4 @@
+#include "smartstock/database/RepositorySavepoint.h"
 #include "smartstock/repositories/PurchaseReturnRepository.h"
 #include <QDateTime>
 #include <QVariant>
@@ -13,7 +14,7 @@ bool PurchaseReturnRepository::validateStatus(const QString& status,QString& err
  const QString v=status.trimmed().toUpper();
  if(v!="DRAFT"&&v!="COMPLETED"&&v!="CANCELLED"){error="Purchase return status must be DRAFT, COMPLETED, or CANCELLED.";return false;}return true;
 }
-QString PurchaseReturnRepository::rollbackFailure(QSqlDatabase&d,const QString&e)const{if(!d.rollback())return e+" Rollback failed: "+d.lastError().text();return e;}
+QString PurchaseReturnRepository::rollbackFailure(QSqlDatabase&d,const QString&e)const{QString error; if(!rollbackRepositorySavepoint(d,error))return e+" Rollback failed: "+error;return e;}
 
 PurchaseReturn PurchaseReturnRepository::fromQuery(const QSqlQuery&q)const{return PurchaseReturn(q.value(0).toInt(),q.value(1).toString(),q.value(2).toInt(),q.value(3).isNull()?0:q.value(3).toInt(),q.value(4).toInt(),q.value(5).toString(),q.value(6).toString(),q.value(7).toLongLong(),q.value(8).toLongLong(),q.value(9).toLongLong(),q.value(10).toLongLong(),q.value(11).isNull()?QString():q.value(11).toString(),q.value(12).isNull()?QString():q.value(12).toString(),q.value(13).toString(),q.value(14).toString());}
 PurchaseReturnItem PurchaseReturnRepository::itemFromQuery(const QSqlQuery&q)const{return PurchaseReturnItem(q.value(0).toInt(),q.value(1).toInt(),q.value(2).toInt(),q.value(3).toInt(),q.value(4).toInt(),q.value(5).toLongLong(),q.value(6).toInt(),q.value(7).toLongLong(),q.value(8).toLongLong(),q.value(9).toString());}
@@ -23,10 +24,10 @@ RepositoryResult<int>PurchaseReturnRepository::createPurchaseReturn(const QStrin
  QSqlDatabase d=QSqlDatabase::database(m_connectionName,false);if(!d.isValid()||!d.isOpen())return RepositoryResult<int>::failureResult("Purchase return repository database connection is not open.");
  QSqlQuery p(d);p.prepare("SELECT supplier_id,status FROM purchases WHERE id=:id");p.bindValue(":id",purchaseId);if(!p.exec())return RepositoryResult<int>::failureResult("Failed to validate purchase: "+p.lastError().text());if(!p.next())return RepositoryResult<int>::failureResult("The referenced purchase does not exist.");if(p.value(1).toString()!=QStringLiteral("RECEIVED"))return RepositoryResult<int>::failureResult("Purchase returns require a received purchase.");
  int supplier=p.value(0).isNull()?0:p.value(0).toInt();QSqlQuery u(d);u.prepare("SELECT 1 FROM users WHERE id=:id");u.bindValue(":id",createdBy);if(!u.exec()||!u.next())return RepositoryResult<int>::failureResult("The referenced user does not exist.");
- if(!d.transaction())return RepositoryResult<int>::failureResult("Failed to start purchase return transaction.");
+ if(!beginRepositorySavepoint(d))return RepositoryResult<int>::failureResult("Failed to start purchase return transaction.");
  QSqlQuery q(d);q.prepare("INSERT INTO purchase_returns(reference_number,purchase_id,supplier_id,created_by,return_date,status,subtotal_minor,tax_minor,discount_minor,total_minor,reason,notes) VALUES(:ref,:purchase,:supplier,:user,:date,:status,:subtotal,:tax,:discount,:total,:reason,:notes)");
  q.bindValue(":ref",ref.trimmed());q.bindValue(":purchase",purchaseId);q.bindValue(":supplier",supplier==0?QVariant():QVariant(supplier));q.bindValue(":user",createdBy);q.bindValue(":date",date.trimmed());q.bindValue(":status",status.trimmed().toUpper());q.bindValue(":subtotal",subtotal);q.bindValue(":tax",tax);q.bindValue(":discount",discount);q.bindValue(":total",total);q.bindValue(":reason",reason.trimmed().isEmpty()?QVariant():reason.trimmed());q.bindValue(":notes",notes.trimmed().isEmpty()?QVariant():notes.trimmed());
- if(!q.exec()){QString x=q.lastError().text();if(x.contains("UNIQUE",Qt::CaseInsensitive))x="A purchase return with that reference number already exists.";return RepositoryResult<int>::failureResult(rollbackFailure(d,x));}if(!d.commit())return RepositoryResult<int>::failureResult(rollbackFailure(d,"Failed to commit purchase return transaction."));
+ if(!q.exec()){QString x=q.lastError().text();if(x.contains("UNIQUE",Qt::CaseInsensitive))x="A purchase return with that reference number already exists.";return RepositoryResult<int>::failureResult(rollbackFailure(d,x));}if(!releaseRepositorySavepoint(d))return RepositoryResult<int>::failureResult(rollbackFailure(d,"Failed to commit purchase return transaction."));
  return RepositoryResult<int>::successResult(q.lastInsertId().toInt());
 }
 
@@ -48,10 +49,10 @@ RepositoryResult<void>PurchaseReturnRepository::updatePurchaseReturn(int id,cons
   if(!purchaseQuery.exec()||!purchaseQuery.next())return RepositoryResult<void>::failureResult("The referenced purchase does not exist.");
   if(purchaseQuery.value(0).isNull()||purchaseQuery.value(0).toInt()!=supplierId)return RepositoryResult<void>::failureResult("Purchase return supplier does not match the original purchase.");
  }
- if(!d.transaction())return RepositoryResult<void>::failureResult("Failed to start purchase return update transaction.");
+ if(!beginRepositorySavepoint(d))return RepositoryResult<void>::failureResult("Failed to start purchase return update transaction.");
  QSqlQuery q(d);q.prepare("UPDATE purchase_returns SET reference_number=:ref,supplier_id=:supplier,return_date=:date,status=:status,subtotal_minor=:subtotal,tax_minor=:tax,discount_minor=:discount,total_minor=:total,reason=:reason,notes=:notes,updated_at=:updated WHERE id=:id");q.bindValue(":ref",ref.trimmed());q.bindValue(":supplier",supplierId<=0?QVariant():QVariant(supplierId));q.bindValue(":date",date.trimmed());q.bindValue(":status",status.trimmed().toUpper());q.bindValue(":subtotal",subtotal);q.bindValue(":tax",tax);q.bindValue(":discount",discount);q.bindValue(":total",total);q.bindValue(":reason",reason.trimmed().isEmpty()?QVariant():reason.trimmed());q.bindValue(":notes",notes.trimmed().isEmpty()?QVariant():notes.trimmed());q.bindValue(":updated",QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));q.bindValue(":id",id);
  if(!q.exec())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to update purchase return: "+q.lastError().text()));if(q.numRowsAffected()!=1)return RepositoryResult<void>::failureResult(rollbackFailure(d,"Purchase return was not found."));
- if(!d.commit())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit purchase return update transaction."));
+ if(!releaseRepositorySavepoint(d))return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit purchase return update transaction."));
  return RepositoryResult<void>::successResult();
 }
 
@@ -59,10 +60,10 @@ RepositoryResult<int>PurchaseReturnRepository::addPurchaseReturnItem(int returnI
  if(returnId<=0||purchaseItemId<=0||quantity<=0||unitCost<0||taxRate<0||taxRate>10000||discount<0||discount>quantity*unitCost)return RepositoryResult<int>::failureResult("Invalid purchase return item data.");
  QSqlDatabase d=QSqlDatabase::database(m_connectionName,false);QSqlQuery pi(d);pi.prepare("SELECT product_id,unit_purchase_price_minor,purchase_id FROM purchase_items WHERE id=:id");pi.bindValue(":id",purchaseItemId);if(!pi.exec()||!pi.next())return RepositoryResult<int>::failureResult("The referenced purchase item does not exist.");if(pi.value(1).toLongLong()!=unitCost)return RepositoryResult<int>::failureResult("Purchase return unit cost does not match the original purchase item.");
  QSqlQuery pr(d);pr.prepare("SELECT status,tax_minor,discount_minor,purchase_id FROM purchase_returns WHERE id=:id");pr.bindValue(":id",returnId);if(!pr.exec()||!pr.next())return RepositoryResult<int>::failureResult("Purchase return was not found.");if(pr.value(0).toString()!="DRAFT")return RepositoryResult<int>::failureResult("Purchase return items require a DRAFT return.");if(pr.value(3).toInt()!=pi.value(2).toInt())return RepositoryResult<int>::failureResult("Purchase return does not match the original purchase.");
- qlonglong tax=pr.value(1).toLongLong(),headerDiscount=pr.value(2).toLongLong(),line=quantity*unitCost-discount;if(!d.transaction())return RepositoryResult<int>::failureResult("Failed to start purchase return item transaction.");
+ qlonglong tax=pr.value(1).toLongLong(),headerDiscount=pr.value(2).toLongLong(),line=quantity*unitCost-discount;if(!beginRepositorySavepoint(d))return RepositoryResult<int>::failureResult("Failed to start purchase return item transaction.");
  QSqlQuery q(d);q.prepare("INSERT INTO purchase_return_items(purchase_return_id,purchase_item_id,product_id,quantity,unit_cost_minor,tax_rate_basis_points,discount_minor,line_total_minor) VALUES(:return,:purchaseitem,:product,:quantity,:unit,:tax,:discount,:line)");
  q.bindValue(":return",returnId);q.bindValue(":purchaseitem",purchaseItemId);q.bindValue(":product",pi.value(0).toInt());q.bindValue(":quantity",quantity);q.bindValue(":unit",unitCost);q.bindValue(":tax",taxRate);q.bindValue(":discount",discount);q.bindValue(":line",line);if(!q.exec())return RepositoryResult<int>::failureResult(rollbackFailure(d,"Failed to add purchase return item: "+q.lastError().text()));
- RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<int>::failureResult(rollbackFailure(d,r.error));if(!d.commit())return RepositoryResult<int>::failureResult(rollbackFailure(d,"Failed to commit purchase return item transaction."));
+ RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<int>::failureResult(rollbackFailure(d,r.error));if(!releaseRepositorySavepoint(d))return RepositoryResult<int>::failureResult(rollbackFailure(d,"Failed to commit purchase return item transaction."));
  return RepositoryResult<int>::successResult(q.lastInsertId().toInt());
 }
 
@@ -72,26 +73,26 @@ RepositoryResult<void>PurchaseReturnRepository::updatePurchaseReturnItem(int ite
  QSqlQuery x(d);x.prepare("SELECT pri.purchase_return_id,pr.status,pr.tax_minor,pr.discount_minor,pr.purchase_id FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id=pri.purchase_return_id WHERE pri.id=:id");x.bindValue(":id",itemId);if(!x.exec()||!x.next())return RepositoryResult<void>::failureResult("Purchase return item was not found.");if(x.value(1).toString()!="DRAFT")return RepositoryResult<void>::failureResult("Purchase return items can only be changed in DRAFT.");
  if(pi.value(2).toInt()!=x.value(4).toInt())return RepositoryResult<void>::failureResult("Purchase return item does not match the original purchase.");
  int returnId=x.value(0).toInt();qlonglong tax=x.value(2).toLongLong(),headerDiscount=x.value(3).toLongLong();
- if(!d.transaction())return RepositoryResult<void>::failureResult("Failed to start purchase return item update transaction.");
+ if(!beginRepositorySavepoint(d))return RepositoryResult<void>::failureResult("Failed to start purchase return item update transaction.");
  QSqlQuery u(d);u.prepare("UPDATE purchase_return_items SET purchase_item_id=:purchaseitem,product_id=:product,quantity=:quantity,unit_cost_minor=:unit,tax_rate_basis_points=:tax,discount_minor=:discount,line_total_minor=:line WHERE id=:id");u.bindValue(":purchaseitem",purchaseItemId);u.bindValue(":product",pi.value(0).toInt());u.bindValue(":quantity",quantity);u.bindValue(":unit",unitCost);u.bindValue(":tax",taxRate);u.bindValue(":discount",discount);u.bindValue(":line",quantity*unitCost-discount);u.bindValue(":id",itemId);
  if(!u.exec())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to update purchase return item: "+u.lastError().text()));if(u.numRowsAffected()!=1)return RepositoryResult<void>::failureResult(rollbackFailure(d,"Purchase return item was not found."));
- RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<void>::failureResult(rollbackFailure(d,r.error));if(!d.commit())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit purchase return item update transaction."));
+ RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<void>::failureResult(rollbackFailure(d,r.error));if(!releaseRepositorySavepoint(d))return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit purchase return item update transaction."));
  return RepositoryResult<void>::successResult();
 }
 
 RepositoryResult<void>PurchaseReturnRepository::removePurchaseReturnItem(int itemId){
  if(itemId<=0)return RepositoryResult<void>::failureResult("Purchase return item ID must be greater than zero.");QSqlDatabase d=QSqlDatabase::database(m_connectionName,false);QSqlQuery x(d);x.prepare("SELECT pri.purchase_return_id,pr.status,pr.tax_minor,pr.discount_minor FROM purchase_return_items pri JOIN purchase_returns pr ON pr.id=pri.purchase_return_id WHERE pri.id=:id");x.bindValue(":id",itemId);if(!x.exec()||!x.next())return RepositoryResult<void>::failureResult("Purchase return item was not found.");if(x.value(1).toString()!="DRAFT")return RepositoryResult<void>::failureResult("Purchase return items can only be removed in DRAFT.");int returnId=x.value(0).toInt();qlonglong tax=x.value(2).toLongLong(),headerDiscount=x.value(3).toLongLong();
- if(!d.transaction())return RepositoryResult<void>::failureResult("Failed to start purchase return item removal transaction.");QSqlQuery u(d);u.prepare("DELETE FROM purchase_return_items WHERE id=:id");u.bindValue(":id",itemId);if(!u.exec())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to remove purchase return item: "+u.lastError().text()));if(u.numRowsAffected()!=1)return RepositoryResult<void>::failureResult(rollbackFailure(d,"Purchase return item was not found."));
- RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<void>::failureResult(rollbackFailure(d,r.error));if(!d.commit())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit purchase return item removal transaction."));
+ if(!beginRepositorySavepoint(d))return RepositoryResult<void>::failureResult("Failed to start purchase return item removal transaction.");QSqlQuery u(d);u.prepare("DELETE FROM purchase_return_items WHERE id=:id");u.bindValue(":id",itemId);if(!u.exec())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to remove purchase return item: "+u.lastError().text()));if(u.numRowsAffected()!=1)return RepositoryResult<void>::failureResult(rollbackFailure(d,"Purchase return item was not found."));
+ RepositoryResult<void> r=recalc(d,returnId,tax,headerDiscount);if(!r.success)return RepositoryResult<void>::failureResult(rollbackFailure(d,r.error));if(!releaseRepositorySavepoint(d))return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit purchase return item removal transaction."));
  return RepositoryResult<void>::successResult();
 }
 
 RepositoryResult<void>PurchaseReturnRepository::deletePurchaseReturn(int id){
- if(id<=0)return RepositoryResult<void>::failureResult("Purchase return ID must be greater than zero.");QSqlDatabase d=QSqlDatabase::database(m_connectionName,false);QSqlQuery s(d);s.prepare("SELECT status FROM purchase_returns WHERE id=:id");s.bindValue(":id",id);if(!s.exec()||!s.next())return RepositoryResult<void>::failureResult("Purchase return was not found.");if(s.value(0).toString()!="DRAFT")return RepositoryResult<void>::failureResult("Only DRAFT purchase returns can be deleted.");if(!d.transaction())return RepositoryResult<void>::failureResult("Failed to start purchase return deletion transaction.");
+ if(id<=0)return RepositoryResult<void>::failureResult("Purchase return ID must be greater than zero.");QSqlDatabase d=QSqlDatabase::database(m_connectionName,false);QSqlQuery s(d);s.prepare("SELECT status FROM purchase_returns WHERE id=:id");s.bindValue(":id",id);if(!s.exec()||!s.next())return RepositoryResult<void>::failureResult("Purchase return was not found.");if(s.value(0).toString()!="DRAFT")return RepositoryResult<void>::failureResult("Only DRAFT purchase returns can be deleted.");if(!beginRepositorySavepoint(d))return RepositoryResult<void>::failureResult("Failed to start purchase return deletion transaction.");
  QSqlQuery u(d);u.prepare("DELETE FROM purchase_returns WHERE id=:id");u.bindValue(":id",id);
  if(!u.exec())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to delete purchase return: "+u.lastError().text()));
  if(u.numRowsAffected()!=1)return RepositoryResult<void>::failureResult(rollbackFailure(d,"Purchase return was not found."));
- if(!d.commit())return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit purchase return deletion transaction."));
+ if(!releaseRepositorySavepoint(d))return RepositoryResult<void>::failureResult(rollbackFailure(d,"Failed to commit purchase return deletion transaction."));
  return RepositoryResult<void>::successResult();
 }
 

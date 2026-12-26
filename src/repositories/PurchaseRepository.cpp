@@ -1,3 +1,4 @@
+#include "smartstock/database/RepositorySavepoint.h"
 #include "smartstock/repositories/PurchaseRepository.h"
 
 #include <QDateTime>
@@ -49,7 +50,7 @@ RepositoryResult<int> PurchaseRepository::createPurchase(
     if (!user.value) return RepositoryResult<int>::failureResult(
         QStringLiteral("The referenced user does not exist."));
 
-    if (!database.transaction()) {
+    if (!beginRepositorySavepoint(database)) {
         return RepositoryResult<int>::failureResult(
             QStringLiteral("Failed to start purchase transaction."));
     }
@@ -84,7 +85,7 @@ RepositoryResult<int> PurchaseRepository::createPurchase(
         return RepositoryResult<int>::failureResult(
             QStringLiteral("Failed to create purchase: %1").arg(databaseError));
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         database.rollback();
         return RepositoryResult<int>::failureResult(
             QStringLiteral("Failed to commit purchase transaction."));
@@ -248,7 +249,7 @@ RepositoryResult<void> PurchaseRepository::updatePurchase(
     if (!supplier.success) return RepositoryResult<void>::failureResult(supplier.error);
     if (!supplier.value) return RepositoryResult<void>::failureResult(
         QStringLiteral("The referenced supplier does not exist."));
-    if (!database.transaction()) return RepositoryResult<void>::failureResult(
+    if (!beginRepositorySavepoint(database)) return RepositoryResult<void>::failureResult(
         QStringLiteral("Failed to start purchase update transaction."));
     QSqlQuery query(database);
     query.prepare(QStringLiteral(
@@ -288,7 +289,7 @@ RepositoryResult<void> PurchaseRepository::updatePurchase(
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Purchase was not found."));
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         database.rollback();
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Failed to commit purchase update transaction."));
@@ -342,7 +343,7 @@ RepositoryResult<int> PurchaseRepository::addPurchaseItem(
         static_cast<qlonglong>(quantity) * unitPurchasePriceMinor;
     const qlonglong lineTotal = gross - discountMinor;
 
-    if (!database.transaction()) return RepositoryResult<int>::failureResult(
+    if (!beginRepositorySavepoint(database)) return RepositoryResult<int>::failureResult(
         QStringLiteral("Failed to start purchase item transaction."));
     QSqlQuery query(database);
     query.prepare(QStringLiteral(
@@ -373,7 +374,7 @@ RepositoryResult<int> PurchaseRepository::addPurchaseItem(
         database.rollback();
         return RepositoryResult<int>::failureResult(totals.error);
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         database.rollback();
         return RepositoryResult<int>::failureResult(
             QStringLiteral("Failed to commit purchase item transaction."));
@@ -424,7 +425,7 @@ RepositoryResult<void> PurchaseRepository::updatePurchaseItem(
         static_cast<qlonglong>(quantity) * unitPurchasePriceMinor;
     const qlonglong lineTotal = gross - discountMinor;
 
-    if (!database.transaction()) return RepositoryResult<void>::failureResult(
+    if (!beginRepositorySavepoint(database)) return RepositoryResult<void>::failureResult(
         QStringLiteral("Failed to start purchase item update transaction."));
     QSqlQuery query(database);
     query.prepare(QStringLiteral(
@@ -457,7 +458,7 @@ RepositoryResult<void> PurchaseRepository::updatePurchaseItem(
         database.rollback();
         return totals;
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         database.rollback();
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Failed to commit purchase item update transaction."));
@@ -487,7 +488,7 @@ RepositoryResult<void> PurchaseRepository::removePurchaseItem(int itemId)
     }
     const qlonglong taxMinor = purchaseTax.value(0).toLongLong();
     const qlonglong purchaseDiscountMinor = purchaseTax.value(1).toLongLong();
-    if (!database.transaction()) return RepositoryResult<void>::failureResult(
+    if (!beginRepositorySavepoint(database)) return RepositoryResult<void>::failureResult(
         QStringLiteral("Failed to start purchase item removal transaction."));
     QSqlQuery query(database);
     query.prepare(QStringLiteral(
@@ -511,7 +512,7 @@ RepositoryResult<void> PurchaseRepository::removePurchaseItem(int itemId)
         database.rollback();
         return totals;
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         database.rollback();
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Failed to commit purchase item removal transaction."));
@@ -541,7 +542,7 @@ RepositoryResult<void> PurchaseRepository::deletePurchase(int id)
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Only DRAFT purchases can be deleted."));
     }
-    if (!database.transaction()) return RepositoryResult<void>::failureResult(
+    if (!beginRepositorySavepoint(database)) return RepositoryResult<void>::failureResult(
         QStringLiteral("Failed to start purchase deletion transaction."));
     QSqlQuery query(database);
     query.prepare(QStringLiteral("DELETE FROM purchases WHERE id=:id;"));
@@ -557,7 +558,7 @@ RepositoryResult<void> PurchaseRepository::deletePurchase(int id)
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Purchase was not found."));
     }
-    if (!database.commit()) {
+    if (!releaseRepositorySavepoint(database)) {
         database.rollback();
         return RepositoryResult<void>::failureResult(
             QStringLiteral("Failed to commit purchase deletion transaction."));
