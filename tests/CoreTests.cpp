@@ -13,6 +13,8 @@
 #include "smartstock/database/migrations/InventoryIntegrityMigration.h"
 #include "smartstock/database/migrations/ApplicationSettingsValidationMigration.h"
 #include "smartstock/database/migrations/CreditQuantityIntegrityMigration.h"
+#include "smartstock/database/migrations/CreditQuantityBoundaryMigration.h"
+#include "smartstock/database/migrations/CreditNoteLifecycleMigration.h"
 #include "smartstock/repositories/ApplicationSettingsRepository.h"
 #include "smartstock/services/AuthenticationService.h"
 #include "smartstock/services/TradeService.h"
@@ -64,11 +66,13 @@ int main(int argc, char** argv)
         InventoryMovementsMigration::migration(),AuditLogsAndApplicationSettingsMigration::migration(),
         InventoryIntegrityMigration::migration(),
         ApplicationSettingsValidationMigration::migration(),
-        CreditQuantityIntegrityMigration::migration()};
+        CreditQuantityIntegrityMigration::migration(),
+        CreditQuantityBoundaryMigration::migration(),
+        CreditNoteLifecycleMigration::migration()};
     if (!migrations.initialize() || !migrations.applyMigrations(list)) {
         qCritical() << migrations.lastError(); return 1;
     }
-    check(scalar(QStringLiteral("SELECT COUNT(*) FROM schema_migrations"))==13,QStringLiteral("migrations"));
+    check(scalar(QStringLiteral("SELECT COUNT(*) FROM schema_migrations"))==15,QStringLiteral("migrations"));
     AuthenticationService auth;
     check(auth.needsAdministrator().value,QStringLiteral("initial setup available"));
     check(!auth.createFirstAdministrator(QStringLiteral("Admin"),QStringLiteral("admin@example.com"),QStringLiteral("short")).success,QStringLiteral("weak password rejected"));

@@ -28,6 +28,8 @@
 #include "smartstock/database/migrations/InventoryIntegrityMigration.h"
 #include "smartstock/database/migrations/ApplicationSettingsValidationMigration.h"
 #include "smartstock/database/migrations/CreditQuantityIntegrityMigration.h"
+#include "smartstock/database/migrations/CreditQuantityBoundaryMigration.h"
+#include "smartstock/database/migrations/CreditNoteLifecycleMigration.h"
 
 int main(int argc, char *argv[])
 {
@@ -117,7 +119,9 @@ int main(int argc, char *argv[])
         smartstock::AuditLogsAndApplicationSettingsMigration::migration(),
         smartstock::InventoryIntegrityMigration::migration(),
         smartstock::ApplicationSettingsValidationMigration::migration(),
-        smartstock::CreditQuantityIntegrityMigration::migration()
+        smartstock::CreditQuantityIntegrityMigration::migration(),
+        smartstock::CreditQuantityBoundaryMigration::migration(),
+        smartstock::CreditNoteLifecycleMigration::migration()
     };
     if (!migrationManager.applyMigrations(migrations)) {
         QMessageBox::critical(

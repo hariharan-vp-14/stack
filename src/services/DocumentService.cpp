@@ -74,7 +74,7 @@ RepositoryResult<int> DocumentService::creditEntireInvoice(int id,const QString&
         const auto items=InvoiceRepository().findItemsByInvoiceId(id);
         if (!items.success) return R::failureResult(items.error);
         CreditNoteRepository credits;
-        const auto created=credits.createCreditNote(number,id,i.customerId(),0,0,date,QStringLiteral("ISSUED"),
+        const auto created=credits.createCreditNote(number,id,i.customerId(),0,0,date,QStringLiteral("DRAFT"),
             i.subtotalMinor(),i.taxMinor(),i.discountMinor(),i.totalMinor(),reason,{},userId);
         if (!created.success) return created;
         for (const auto& item : items.value) {
@@ -106,6 +106,8 @@ RepositoryResult<int> DocumentService::creditEntireInvoice(int id,const QString&
                 item.quantity(),item.unitSellingPriceMinor(),item.taxRateBasisPoints(),item.discountMinor());
             if (!added.success) return R::failureResult(added.error);
         }
+        const auto issued=credits.issueCreditNote(created.value);
+        if (!issued.success) return R::failureResult(issued.error);
         return audited(created,userId,QStringLiteral("ISSUE"),QStringLiteral("CREDIT_NOTE"));
     });
 }
@@ -216,7 +218,7 @@ RepositoryResult<int> DocumentService::creditItems(int id,const QString& number,
         }
         if (net>max-tax) return R::failureResult(QStringLiteral("Credit total is too large."));
         CreditNoteRepository repo;
-        auto created=repo.createCreditNote(number,id,inv.customerId(),0,0,date,QStringLiteral("ISSUED"),
+        auto created=repo.createCreditNote(number,id,inv.customerId(),0,0,date,QStringLiteral("DRAFT"),
             net,tax,0,net+tax,reason,{},user);
         if (!created.success) return created;
         for (const auto& line:selected) {
@@ -225,6 +227,8 @@ RepositoryResult<int> DocumentService::creditItems(int id,const QString& number,
                 line.quantity,i.unitSellingPriceMinor(),i.taxRateBasisPoints(),line.discount);
             if (!added.success) return R::failureResult(added.error);
         }
+        const auto issued=repo.issueCreditNote(created.value);
+        if (!issued.success) return R::failureResult(issued.error);
         return audited(created,user,QStringLiteral("ISSUE"),QStringLiteral("CREDIT_NOTE"));
     });
 }

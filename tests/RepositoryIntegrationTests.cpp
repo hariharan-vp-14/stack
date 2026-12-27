@@ -13,6 +13,8 @@
 #include "smartstock/database/migrations/InventoryIntegrityMigration.h"
 #include "smartstock/database/migrations/ApplicationSettingsValidationMigration.h"
 #include "smartstock/database/migrations/CreditQuantityIntegrityMigration.h"
+#include "smartstock/database/migrations/CreditQuantityBoundaryMigration.h"
+#include "smartstock/database/migrations/CreditNoteLifecycleMigration.h"
 #include "smartstock/repositories/RoleRepository.h"
 #include "smartstock/repositories/UserRepository.h"
 #include "smartstock/repositories/CategoryRepository.h"
@@ -47,6 +49,7 @@
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTemporaryDir>
+#include <QSqlError>
 #include <cstdio>
 #include <memory>
 #include <algorithm>
@@ -84,7 +87,9 @@ std::vector<Migration> integrationMigrations()
         AuditLogsAndApplicationSettingsMigration::migration(),
         InventoryIntegrityMigration::migration(),
         ApplicationSettingsValidationMigration::migration(),
-        CreditQuantityIntegrityMigration::migration()
+        CreditQuantityIntegrityMigration::migration(),
+        CreditQuantityBoundaryMigration::migration(),
+        CreditNoteLifecycleMigration::migration()
     };
 }
 
@@ -187,6 +192,363 @@ private:
     QString m_error;
 };
 
+void verifyCreditNoteLifecycleMigration()
+{
+    const std::vector<Migration> migrations = integrationMigrations();
+    std::vector<Migration> throughVersion14 = migrations;
+    throughVersion14.pop_back();
+
+    QTemporaryDir validDirectory;
+    check(validDirectory.isValid(),
+          QStringLiteral("migration 15 valid-data temp directory"));
+    if (!validDirectory.isValid()) {
+        return;
+    }
+
+    {
+        const QString connectionName =
+            QStringLiteral("migration15_valid_data");
+        DatabaseManager database(
+            connectionName,
+            validDirectory.filePath(QStringLiteral("valid.db")));
+        MigrationManager manager(connectionName);
+        bool ready = database.open() &&
+                     manager.initialize() &&
+                     manager.applyMigrations(throughVersion14);
+        check(ready, QStringLiteral("migration 15 historical fixture to version 14"));
+        if (ready) {
+            QSqlDatabase connection =
+                QSqlDatabase::database(connectionName, false);
+            QSqlQuery seed(connection);
+            ready = seed.exec(QStringLiteral("PRAGMA foreign_keys=OFF;")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO invoices("
+                    "id,invoice_number,sale_id,issue_date,status,subtotal_minor,"
+                    "tax_minor,discount_minor,total_minor) VALUES("
+                    "5001,'M15-VALID-INV',5001,'2026-01-01','DRAFT',200,0,0,200);")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO invoice_items("
+                    "id,invoice_id,product_description,quantity,"
+                    "unit_selling_price_minor,tax_rate_basis_points,"
+                    "discount_minor,line_total_minor) VALUES("
+                    "5002,5001,'M15 historical item',2,100,0,0,200);")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO credit_notes("
+                    "id,credit_note_number,invoice_id,issue_date,status,"
+                    "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                    "reason,created_by) VALUES("
+                    "5003,'M15-VALID-CN',5001,'2026-01-02','ISSUED',"
+                    "100,0,0,100,'Historical valid note',1);")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO credit_note_items("
+                    "id,credit_note_id,invoice_item_id,product_description,"
+                    "quantity,unit_selling_price_minor,tax_rate_basis_points,"
+                    "discount_minor,line_total_minor) VALUES("
+                    "5004,5003,5002,'M15 historical item',1,100,0,0,100);"));
+            check(ready,
+                  QStringLiteral("seed valid pre-migration credit-note records"));
+            if (ready) {
+                check(manager.applyMigrations(migrations),
+                      QStringLiteral("migration 15 preserves valid historical data"));
+                QSqlQuery preserved(connection);
+                check(preserved.exec(QStringLiteral(
+                          "SELECT cn.id,cn.status,cn.amount_minor,"
+                          "cni.id,cni.invoice_item_id,cni.quantity "
+                          "FROM credit_notes cn JOIN credit_note_items cni "
+                          "ON cni.credit_note_id=cn.id WHERE cn.id=5003;")) &&
+                          preserved.next() &&
+                          preserved.value(0).toInt() == 5003 &&
+                          preserved.value(1).toString() == QStringLiteral("ISSUED") &&
+                          preserved.value(2).toInt() == 100 &&
+                          preserved.value(3).toInt() == 5004 &&
+                          preserved.value(4).toInt() == 5002 &&
+                          preserved.value(5).toInt() == 1,
+                      QStringLiteral("migration 15 copies historical rows unchanged"));
+                check(manager.currentVersion() == 15 &&
+                          manager.applyMigrations(migrations) &&
+                          manager.currentVersion() == 15,
+                      QStringLiteral("migration 15 replay is idempotent"));
+
+                QSqlQuery invalidDraftSeed(connection);
+                const bool invalidDraftReady =
+                    invalidDraftSeed.exec(QStringLiteral(
+                        "INSERT INTO invoices("
+                        "id,invoice_number,sale_id,issue_date,status,"
+                        "subtotal_minor,tax_minor,discount_minor,total_minor) "
+                        "VALUES(5005,'M15-CROSS-INV',5005,'2026-01-01',"
+                        "'DRAFT',200,0,0,200);")) &&
+                    invalidDraftSeed.exec(QStringLiteral(
+                        "INSERT INTO invoice_items("
+                        "id,invoice_id,product_description,quantity,"
+                        "unit_selling_price_minor,tax_rate_basis_points,"
+                        "discount_minor,line_total_minor) VALUES("
+                        "5006,5005,'M15 cross item',2,100,0,0,200);")) &&
+                    invalidDraftSeed.exec(QStringLiteral(
+                        "INSERT INTO credit_notes("
+                        "id,credit_note_number,invoice_id,issue_date,status,"
+                        "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                        "reason,created_by) VALUES("
+                        "5007,'M15-CROSS-DRAFT',5001,'2026-01-02','DRAFT',"
+                        "100,0,0,100,'Cross transition check',1);")) &&
+                    invalidDraftSeed.exec(QStringLiteral(
+                        "DROP TRIGGER trg_credit_note_items_require_draft;")) &&
+                    invalidDraftSeed.exec(QStringLiteral(
+                        "INSERT INTO credit_note_items("
+                        "id,credit_note_id,invoice_item_id,product_description,"
+                        "quantity,unit_selling_price_minor,tax_rate_basis_points,"
+                        "discount_minor,line_total_minor) VALUES("
+                        "5008,5007,5006,'M15 cross item',1,100,0,0,100);"));
+                check(invalidDraftReady,
+                      QStringLiteral(
+                          "seed invalid draft relationship for transition guard"));
+                QSqlQuery issueInvalidDraft(connection);
+                check(invalidDraftReady &&
+                          !issueInvalidDraft.exec(QStringLiteral(
+                              "UPDATE credit_notes SET status='ISSUED' "
+                              "WHERE id=5007;")),
+                      QStringLiteral(
+                          "database rejects cross-invoice draft issuance"));
+                QSqlQuery invalidDraftState(connection);
+                check(invalidDraftState.exec(QStringLiteral(
+                          "SELECT status FROM credit_notes WHERE id=5007;")) &&
+                          invalidDraftState.next() &&
+                          invalidDraftState.value(0).toString() ==
+                              QStringLiteral("DRAFT"),
+                      QStringLiteral(
+                          "invalid transition leaves draft status unchanged"));
+            }
+        }
+    }
+
+    QTemporaryDir invalidDirectory;
+    check(invalidDirectory.isValid(),
+          QStringLiteral("migration 15 invalid-data temp directory"));
+    if (!invalidDirectory.isValid()) {
+        return;
+    }
+
+    {
+        const QString connectionName =
+            QStringLiteral("migration15_invalid_data");
+        DatabaseManager database(
+            connectionName,
+            invalidDirectory.filePath(QStringLiteral("invalid.db")));
+        MigrationManager manager(connectionName);
+        bool ready = database.open() &&
+                     manager.initialize() &&
+                     manager.applyMigrations(throughVersion14);
+        check(ready,
+              QStringLiteral("migration 15 invalid fixture to version 14"));
+        if (ready) {
+            QSqlDatabase connection =
+                QSqlDatabase::database(connectionName, false);
+            QSqlQuery seed(connection);
+            ready = seed.exec(QStringLiteral("PRAGMA foreign_keys=OFF;")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO credit_notes("
+                    "id,credit_note_number,invoice_id,issue_date,status,"
+                    "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                    "reason,created_by) VALUES("
+                    "5901,'M15-EMPTY-CN',5999,'2026-01-02','ISSUED',"
+                    "0,0,0,0,'Historical empty note',5999);"));
+            check(ready,
+                  QStringLiteral("seed historical empty issued header"));
+            if (ready) {
+                check(!manager.applyMigrations(migrations),
+                      QStringLiteral("migration 15 rejects empty issued history"));
+                check(manager.currentVersion() == 14 &&
+                          !manager.isMigrationApplied(15),
+                      QStringLiteral(
+                          "failed migration 15 is not accepted or recorded"));
+                QSqlQuery preserved(connection);
+                check(preserved.exec(QStringLiteral(
+                          "SELECT id,status FROM credit_notes WHERE id=5901;")) &&
+                          preserved.next() &&
+                          preserved.value(0).toInt() == 5901 &&
+                          preserved.value(1).toString() == QStringLiteral("ISSUED"),
+                      QStringLiteral(
+                          "failed migration 15 preserves invalid history for manual review"));
+                QSqlQuery rolledBackTemp(connection);
+                check(rolledBackTemp.exec(QStringLiteral(
+                          "SELECT COUNT(*) FROM sqlite_temp_master "
+                          "WHERE name IN ('credit_note_lifecycle_guard',"
+                          "'credit_notes_m15','credit_note_items_m15');")) &&
+                          rolledBackTemp.next() &&
+                          rolledBackTemp.value(0).toInt() == 0,
+                      QStringLiteral(
+                          "failed migration 15 rolls back temporary objects"));
+            }
+        }
+    }
+}
+
+void verifyIndependentCreditIssuance(
+    const QString& databasePath,
+    int invoiceId,
+    int invoiceItemId,
+    int customerId,
+    int userId,
+    int productId,
+    const QString& description,
+    qlonglong unitPrice)
+{
+    const QString connectionA = QStringLiteral("credit_issue_connection_a");
+    const QString connectionB = QStringLiteral("credit_issue_connection_b");
+    DatabaseManager managerA(connectionA, databasePath);
+    DatabaseManager managerB(connectionB, databasePath);
+    const bool openedA = managerA.open();
+    const bool openedB = managerB.open();
+    check(openedA && openedB,
+          QStringLiteral("independent configured SQLite connections open"));
+    if (!openedA || !openedB) {
+        managerA.close();
+        managerB.close();
+        return;
+    }
+
+    CreditNoteRepository creditsA(connectionA);
+    CreditNoteRepository creditsB(connectionB);
+    const auto draftA = creditsA.createCreditNote(
+        QStringLiteral("CN-CONCURRENT-A"),
+        invoiceId,
+        customerId,
+        0,
+        0,
+        QStringLiteral("2026-12-28"),
+        QStringLiteral("DRAFT"),
+        unitPrice,
+        0,
+        0,
+        unitPrice,
+        QStringLiteral("Independent-connection issuance A"),
+        {},
+        userId);
+    const auto draftB = creditsB.createCreditNote(
+        QStringLiteral("CN-CONCURRENT-B"),
+        invoiceId,
+        customerId,
+        0,
+        0,
+        QStringLiteral("2026-12-28"),
+        QStringLiteral("DRAFT"),
+        unitPrice,
+        0,
+        0,
+        unitPrice,
+        QStringLiteral("Independent-connection issuance B"),
+        {},
+        userId);
+    check(draftA.success && draftB.success,
+          QStringLiteral("competing draft headers created"));
+    if (!draftA.success || !draftB.success) {
+        managerA.close();
+        managerB.close();
+        return;
+    }
+
+    const auto itemA = creditsA.addCreditNoteItem(
+        draftA.value, invoiceItemId, productId, description, 1, unitPrice, 0, 0);
+    const auto itemB = creditsB.addCreditNoteItem(
+        draftB.value, invoiceItemId, productId, description, 1, unitPrice, 0, 0);
+    check(itemA.success && itemB.success,
+          QStringLiteral("both connections stage the same remaining quantity"));
+    if (!itemA.success || !itemB.success) {
+        managerA.close();
+        managerB.close();
+        return;
+    }
+
+    QSqlDatabase databaseA = QSqlDatabase::database(connectionA, false);
+    QSqlDatabase databaseB = QSqlDatabase::database(connectionB, false);
+    check(databaseA.transaction() && databaseB.transaction(),
+          QStringLiteral("independent competing transactions begin"));
+
+    QSqlQuery snapshotA(databaseA);
+    QSqlQuery snapshotB(databaseB);
+    const QString activeQuantityQuery = QStringLiteral(
+        "SELECT COALESCE(SUM(cni.quantity),0) "
+        "FROM credit_note_items cni "
+        "JOIN credit_notes cn ON cn.id=cni.credit_note_id "
+        "WHERE cni.invoice_item_id=%1 AND cn.status='ISSUED';")
+            .arg(invoiceItemId);
+    const bool readA = snapshotA.exec(activeQuantityQuery) &&
+                       snapshotA.next() &&
+                       snapshotA.value(0).toInt() == 0;
+    snapshotA.finish();
+    const bool readB = snapshotB.exec(activeQuantityQuery) &&
+                       snapshotB.next() &&
+                       snapshotB.value(0).toInt() == 0;
+    snapshotB.finish();
+    check(readA && readB,
+          QStringLiteral(
+              "both transactions observe zero issued quantity before competition"));
+
+    const auto issueA = creditsA.issueCreditNote(draftA.value);
+    const auto auditA = issueA.success
+        ? AuditRepository(connectionA).append(
+              userId, QStringLiteral("ISSUE"), QStringLiteral("CREDIT_NOTE"),
+              draftA.value)
+        : RepositoryResult<void>::failureResult(issueA.error);
+    const bool committedA = issueA.success && auditA.success && databaseA.commit();
+    if (!committedA) {
+        databaseA.rollback();
+    }
+    check(committedA,
+          QStringLiteral("first independent issuance and audit commit"));
+
+    const auto staleIssueB = creditsB.issueCreditNote(draftB.value);
+    const QString lockError = staleIssueB.error;
+    const bool lockSurfaced =
+        lockError.contains(QStringLiteral("locked"), Qt::CaseInsensitive) ||
+        lockError.contains(QStringLiteral("busy"), Qt::CaseInsensitive);
+    check(!staleIssueB.success && lockSurfaced,
+          QStringLiteral("stale second connection reports SQLite lock/busy"));
+    databaseB.rollback();
+
+    const auto afterLockFailure = creditsB.findById(draftB.value);
+    const auto stagedItems = creditsB.findItemsByCreditNoteId(draftB.value);
+    check(afterLockFailure.success &&
+              afterLockFailure.value.status() == QStringLiteral("DRAFT") &&
+              stagedItems.success && stagedItems.value.size() == 1,
+          QStringLiteral("busy failure leaves staged draft unchanged"));
+
+    check(databaseB.transaction(),
+          QStringLiteral("second connection retry transaction begins"));
+    const auto retryIssueB = creditsB.issueCreditNote(draftB.value);
+    check(!retryIssueB.success,
+          QStringLiteral("retry cannot issue quantity already consumed"));
+    databaseB.rollback();
+
+    QSqlQuery committedState(databaseA);
+    committedState.prepare(QStringLiteral(
+        "SELECT "
+        "(SELECT COUNT(*) FROM credit_notes WHERE id=:issued "
+        "AND status='ISSUED'),"
+        "(SELECT COUNT(*) FROM credit_notes WHERE id=:draft "
+        "AND status='DRAFT'),"
+        "(SELECT COALESCE(SUM(quantity),0) FROM credit_note_items cni "
+        "JOIN credit_notes cn ON cn.id=cni.credit_note_id "
+        "WHERE cni.invoice_item_id=:item AND cn.status='ISSUED'),"
+        "(SELECT COUNT(*) FROM audit_logs WHERE entity_type='CREDIT_NOTE' "
+        "AND entity_id=:issued AND action='ISSUE'),"
+        "(SELECT COUNT(*) FROM audit_logs WHERE entity_type='CREDIT_NOTE' "
+        "AND entity_id=:draft AND action='ISSUE');"));
+    committedState.bindValue(QStringLiteral(":issued"), draftA.value);
+    committedState.bindValue(QStringLiteral(":draft"), draftB.value);
+    committedState.bindValue(QStringLiteral(":item"), invoiceItemId);
+    const bool consistent = committedState.exec() &&
+        committedState.next() &&
+        committedState.value(0).toInt() == 1 &&
+        committedState.value(1).toInt() == 1 &&
+        committedState.value(2).toInt() == 1 &&
+        committedState.value(3).toInt() == 1 &&
+        committedState.value(4).toInt() == 0;
+    check(consistent,
+          QStringLiteral(
+              "concurrent issuance quantity and audit state are consistent"));
+
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -208,6 +570,8 @@ int main(int argc, char** argv)
             return failed == 0 ? 0 : 1;
         }
 
+        verifyCreditNoteLifecycleMigration();
+
         completedDatabasePath = fixture.databasePath();
         check(QFileInfo(completedDatabasePath).isFile(),
               QStringLiteral("temporary database file creation"));
@@ -222,11 +586,11 @@ int main(int argc, char** argv)
                   pragma.value(0).toInt() == 1,
               QStringLiteral("foreign key enforcement enabled"));
 
-        check(fixture.migrations().currentVersion() == 13,
-              QStringLiteral("current migration version 12"));
+        check(fixture.migrations().currentVersion() == 15,
+              QStringLiteral("current migration version 15"));
         check(scalar(QStringLiteral(
-                  "SELECT COUNT(*) FROM schema_migrations")) == 13,
-              QStringLiteral("all 12 migrations recorded"));
+                  "SELECT COUNT(*) FROM schema_migrations")) == 15,
+              QStringLiteral("all 15 migrations recorded"));
         check(scalar(QStringLiteral(
                   "SELECT COUNT(*) FROM schema_migrations "
                   "WHERE version=12 "
@@ -237,6 +601,16 @@ int main(int argc, char** argv)
                   "WHERE version=13 "
                   "AND name='harden_credit_note_quantity_integrity'")) == 1,
               QStringLiteral("migration 13 name and version"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM schema_migrations "
+                  "WHERE version=14 "
+                  "AND name='harden_credit_quantity_relationships'")) == 1,
+              QStringLiteral("migration 14 name and version"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM schema_migrations "
+                  "WHERE version=15 "
+                  "AND name='introduce_credit_note_draft_lifecycle'")) == 1,
+              QStringLiteral("migration 15 name and version"));
 
         check(tableExists(QStringLiteral("roles")),
               QStringLiteral("roles table available"));
@@ -298,8 +672,8 @@ int main(int argc, char** argv)
                   integrationMigrations()),
               QStringLiteral("migration replay without failure"));
         check(scalar(QStringLiteral(
-                  "SELECT COUNT(*) FROM schema_migrations")) == 13,
-              QStringLiteral("migration replay remains at 12 records"));
+                  "SELECT COUNT(*) FROM schema_migrations")) == 15,
+              QStringLiteral("migration replay remains at 15 records"));
         check(settingCountBefore ==
                   scalar(QStringLiteral(
                       "SELECT COUNT(*) FROM application_settings "
@@ -1226,6 +1600,12 @@ int main(int argc, char** argv)
             workflowUser.value);
         check(fullCredit.success,
               QStringLiteral("full credit note creation"));
+        check(fullCredit.success &&
+                  scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM audit_logs WHERE entity_type="
+                      "'CREDIT_NOTE' AND action='ISSUE' AND entity_id=") +
+                      QString::number(fullCredit.value)) == 1,
+              QStringLiteral("full credit appends exactly one issue audit"));
         CreditNoteRepository credits;
         const auto fullCreditRecord = credits.findById(fullCredit.value);
         check(fullCredit.success &&
@@ -1296,6 +1676,8 @@ int main(int argc, char** argv)
             {{partialItems.value.front().id(), 1}});
         check(secondPartialCredit.success,
               QStringLiteral("exact cumulative partial credit limit"));
+        const int notesBeforeExcessCredit =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes"));
         check(!documents.creditItems(
                   partialInvoice.value,
                   QStringLiteral("CN-TASK30-3-PARTIAL-EXCESS"),
@@ -1304,6 +1686,9 @@ int main(int argc, char** argv)
                   workflowUser.value,
                   {{partialItems.value.front().id(), 1}}).success,
               QStringLiteral("cumulative partial credit excess rejected"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes")) ==
+                  notesBeforeExcessCredit,
+              QStringLiteral("failed service issuance leaves no partial header"));
 
         const auto thirdCreditAttempt =
             credits.addCreditNoteItem(
@@ -1330,6 +1715,457 @@ int main(int argc, char** argv)
             {{partialItems.value.front().id(), 2}});
         check(afterVoidCredit.success,
               QStringLiteral("voided credits release cumulative quantity"));
+
+        QSqlQuery crossCreditHeader(fixture.connection());
+        check(crossCreditHeader.exec(
+                  QStringLiteral(
+                      "INSERT INTO credit_notes("
+                      "credit_note_number,invoice_id,issue_date,status,"
+                      "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                      "reason,created_by"
+                      ") VALUES("
+                      "'CN-TASK33-CROSS',") +
+                  QString::number(partialInvoice.value) +
+                  QStringLiteral(
+                      ",'2026-12-28','DRAFT',0,0,0,0,"
+                      "'Cross-invoice validation',") +
+                  QString::number(workflowUser.value) +
+                  QStringLiteral(");")),
+              QStringLiteral("cross-invoice credit header direct SQL insert"));
+        const int crossHeaderId =
+            crossCreditHeader.lastInsertId().toInt();
+        QSqlQuery crossCreditItem(fixture.connection());
+        check(!crossCreditItem.exec(
+                  QStringLiteral(
+                      "INSERT INTO credit_note_items("
+                      "credit_note_id,invoice_item_id,product_id,"
+                      "product_description,quantity,"
+                      "unit_selling_price_minor,tax_rate_basis_points,"
+                      "discount_minor,line_total_minor"
+                      ") VALUES(") +
+                  QString::number(crossHeaderId) +
+                  QStringLiteral(",") +
+                  QString::number(invoiceItems.value.front().id()) +
+                  QStringLiteral(",") +
+                  QString::number(workflowProduct.value) +
+                  QStringLiteral(
+                      ",'Cross invoice item',1,250,1000,0,250);")),
+              QStringLiteral("cross-invoice direct credit item rejected"));
+
+        QSqlQuery nullCreditHeader(fixture.connection());
+        check(nullCreditHeader.exec(
+                  QStringLiteral(
+                      "INSERT INTO credit_notes("
+                      "credit_note_number,invoice_id,issue_date,status,"
+                      "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                      "reason,created_by"
+                      ") VALUES("
+                      "'CN-TASK33-NULL',") +
+                  QString::number(partialInvoice.value) +
+                  QStringLiteral(
+                      ",'2026-12-28','DRAFT',0,0,0,0,"
+                      "'NULL item validation',") +
+                  QString::number(workflowUser.value) +
+                  QStringLiteral(");")),
+              QStringLiteral("NULL invoice-item credit header direct SQL insert"));
+        const int nullHeaderId =
+            nullCreditHeader.lastInsertId().toInt();
+        QSqlQuery nullCreditItem(fixture.connection());
+        check(!nullCreditItem.exec(
+                  QStringLiteral(
+                      "INSERT INTO credit_note_items("
+                      "credit_note_id,invoice_item_id,product_id,"
+                      "product_description,quantity,"
+                      "unit_selling_price_minor,tax_rate_basis_points,"
+                      "discount_minor,line_total_minor"
+                      ") VALUES(") +
+                  QString::number(nullHeaderId) +
+                  QStringLiteral(",NULL,") +
+                  QString::number(workflowProduct.value) +
+                  QStringLiteral(
+                      ",'NULL invoice item',1,250,1000,0,250);")),
+              QStringLiteral("NULL invoice-item direct credit rejected"));
+
+        const auto draftCredit = credits.createCreditNote(
+            QStringLiteral("CN-TASK33-DRAFT"),
+            invoice.value,
+            workflowCustomer.value,
+            0,
+            0,
+            QStringLiteral("2026-12-28"),
+            QStringLiteral("DRAFT"),
+            250,
+            25,
+            0,
+            275,
+            QStringLiteral("Draft lifecycle test"),
+            {},
+            workflowUser.value);
+        check(draftCredit.success,
+              QStringLiteral("repository creates a draft credit note"));
+        check(draftCredit.success &&
+                  !credits.issueCreditNote(draftCredit.value).success,
+              QStringLiteral("empty draft cannot be issued"));
+        if (draftCredit.success) {
+            const auto draftRecord = credits.findById(draftCredit.value);
+            check(draftRecord.success &&
+                      draftRecord.value.status() == QStringLiteral("DRAFT"),
+                  QStringLiteral("failed empty issuance preserves draft"));
+        }
+        check(!credits.createCreditNote(
+                   QStringLiteral("CN-TASK33-REPOSITORY-ISSUED"),
+                   invoice.value,
+                   workflowCustomer.value,
+                   0,
+                   0,
+                   QStringLiteral("2026-12-28"),
+                   QStringLiteral("ISSUED"),
+                   250,
+                   25,
+                   0,
+                   275,
+                   QStringLiteral("Direct repository issue rejected"),
+                   {},
+                   workflowUser.value).success,
+              QStringLiteral("repository cannot create an issued header"));
+        QSqlQuery directIssuedHeader(fixture.connection());
+        check(!directIssuedHeader.exec(
+                  QStringLiteral(
+                      "INSERT INTO credit_notes("
+                      "credit_note_number,invoice_id,issue_date,status,"
+                      "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                      "reason,created_by) VALUES("
+                      "'CN-TASK33-DIRECT-SQL-ISSUED',") +
+                  QString::number(invoice.value) +
+                  QStringLiteral(
+                      ",'2026-12-28','ISSUED',250,25,0,275,"
+                      "'Direct SQL issue rejected',") +
+                  QString::number(workflowUser.value) +
+                  QStringLiteral(");")),
+              QStringLiteral("direct SQL cannot create an issued header"));
+
+        if (draftCredit.success) {
+            const auto& originalItem = invoiceItems.value.front();
+            check(!credits.addCreditNoteItem(
+                       draftCredit.value, 0, originalItem.productId(),
+                       originalItem.productDescription(), 1,
+                       originalItem.unitSellingPriceMinor(),
+                       originalItem.taxRateBasisPoints(), 0).success,
+                  QStringLiteral("repository rejects zero invoice-item ID"));
+            check(!credits.addCreditNoteItem(
+                       draftCredit.value, -1, originalItem.productId(),
+                       originalItem.productDescription(), 1,
+                       originalItem.unitSellingPriceMinor(),
+                       originalItem.taxRateBasisPoints(), 0).success,
+                  QStringLiteral("repository rejects negative invoice-item ID"));
+            check(!credits.addCreditNoteItem(
+                       draftCredit.value, 999999, originalItem.productId(),
+                       originalItem.productDescription(), 1,
+                       originalItem.unitSellingPriceMinor(),
+                       originalItem.taxRateBasisPoints(), 0).success,
+                  QStringLiteral("repository rejects nonexistent invoice-item ID"));
+            check(!credits.addCreditNoteItem(
+                       draftCredit.value,
+                       partialItems.value.front().id(),
+                       partialItems.value.front().productId(),
+                       partialItems.value.front().productDescription(),
+                       1,
+                       partialItems.value.front().unitSellingPriceMinor(),
+                       partialItems.value.front().taxRateBasisPoints(),
+                       0).success,
+                  QStringLiteral("repository rejects cross-invoice item"));
+
+            const auto addedDraftItem = credits.addCreditNoteItem(
+                draftCredit.value, originalItem.id(), originalItem.productId(),
+                originalItem.productDescription(), 1,
+                originalItem.unitSellingPriceMinor(),
+                originalItem.taxRateBasisPoints(), 0);
+            check(addedDraftItem.success,
+                  QStringLiteral("repository accepts valid same-invoice draft item"));
+
+            const auto replacementDraft = credits.createCreditNote(
+                QStringLiteral("CN-TASK33-REPLACE"),
+                invoice.value,
+                workflowCustomer.value,
+                0,
+                0,
+                QStringLiteral("2026-12-28"),
+                QStringLiteral("DRAFT"),
+                250,
+                25,
+                0,
+                275,
+                QStringLiteral("Replace trigger test"),
+                {},
+                workflowUser.value);
+            check(replacementDraft.success,
+                  QStringLiteral("replacement test draft creation"));
+            if (replacementDraft.success) {
+                auto replacementInsert = [&](int itemId, int targetCreditId) {
+                    QSqlQuery q(fixture.connection());
+                    q.prepare(QStringLiteral(
+                        "INSERT OR REPLACE INTO credit_note_items("
+                        "id,credit_note_id,invoice_item_id,product_id,"
+                        "product_description,quantity,unit_selling_price_minor,"
+                        "tax_rate_basis_points,discount_minor,line_total_minor) "
+                        "VALUES(:id,:credit,:invoice_item,:product,:description,"
+                        "1,:unit,:tax,0,:line);"));
+                    q.bindValue(QStringLiteral(":id"), itemId);
+                    q.bindValue(QStringLiteral(":credit"), targetCreditId);
+                    q.bindValue(
+                        QStringLiteral(":invoice_item"), originalItem.id());
+                    q.bindValue(
+                        QStringLiteral(":product"), originalItem.productId());
+                    q.bindValue(
+                        QStringLiteral(":description"),
+                        originalItem.productDescription());
+                    q.bindValue(
+                        QStringLiteral(":unit"),
+                        originalItem.unitSellingPriceMinor());
+                    q.bindValue(
+                        QStringLiteral(":tax"),
+                        originalItem.taxRateBasisPoints());
+                    q.bindValue(
+                        QStringLiteral(":line"),
+                        originalItem.unitSellingPriceMinor());
+                    return q.exec();
+                };
+                const auto addedReplacementItem = credits.addCreditNoteItem(
+                    replacementDraft.value, originalItem.id(),
+                    originalItem.productId(),
+                    originalItem.productDescription(), 1,
+                    originalItem.unitSellingPriceMinor(),
+                    originalItem.taxRateBasisPoints(), 0);
+                check(addedReplacementItem.success,
+                      QStringLiteral("unique-conflict draft item seed"));
+                if (addedReplacementItem.success) {
+                    check(!replacementInsert(
+                              addedReplacementItem.value + 1000000,
+                              replacementDraft.value),
+                          QStringLiteral(
+                              "REPLACE cannot displace a composite unique key"));
+                    check(scalar(QStringLiteral(
+                              "SELECT COUNT(*) FROM credit_note_items "
+                              "WHERE credit_note_id=") +
+                              QString::number(replacementDraft.value) +
+                              QStringLiteral(" AND invoice_item_id=") +
+                              QString::number(originalItem.id())) == 1,
+                          QStringLiteral(
+                              "rejected unique-key REPLACE preserves item"));
+                    QSqlQuery upsertUnique(fixture.connection());
+                    upsertUnique.prepare(QStringLiteral(
+                        "INSERT INTO credit_note_items("
+                        "credit_note_id,invoice_item_id,product_id,"
+                        "product_description,quantity,unit_selling_price_minor,"
+                        "tax_rate_basis_points,discount_minor,line_total_minor) "
+                        "VALUES(:credit,:invoice_item,:product,:description,"
+                        "1,:unit,:tax,0,:line) "
+                        "ON CONFLICT(credit_note_id,invoice_item_id) "
+                        "DO UPDATE SET quantity=excluded.quantity;"));
+                    upsertUnique.bindValue(
+                        QStringLiteral(":credit"), replacementDraft.value);
+                    upsertUnique.bindValue(
+                        QStringLiteral(":invoice_item"), originalItem.id());
+                    upsertUnique.bindValue(
+                        QStringLiteral(":product"), originalItem.productId());
+                    upsertUnique.bindValue(
+                        QStringLiteral(":description"),
+                        originalItem.productDescription());
+                    upsertUnique.bindValue(
+                        QStringLiteral(":unit"),
+                        originalItem.unitSellingPriceMinor());
+                    upsertUnique.bindValue(
+                        QStringLiteral(":tax"),
+                        originalItem.taxRateBasisPoints());
+                    upsertUnique.bindValue(
+                        QStringLiteral(":line"),
+                        originalItem.unitSellingPriceMinor());
+                    check(!upsertUnique.exec(),
+                          QStringLiteral(
+                              "unique-key UPSERT cannot modify a credit item"));
+                    check(scalar(QStringLiteral(
+                              "SELECT quantity FROM credit_note_items WHERE id=") +
+                              QString::number(addedReplacementItem.value)) == 1,
+                          QStringLiteral(
+                              "rejected unique-key UPSERT preserves credit item"));
+
+                    check(credits.issueCreditNote(draftCredit.value).success,
+                          QStringLiteral("valid draft transitions to issued"));
+
+                    const auto primaryReplacementDraft =
+                        credits.createCreditNote(
+                            QStringLiteral("CN-TASK33-REPLACE-PRIMARY"),
+                            invoice.value,
+                            workflowCustomer.value,
+                            0,
+                            0,
+                            QStringLiteral("2026-12-28"),
+                            QStringLiteral("DRAFT"),
+                            250,
+                            25,
+                            0,
+                            275,
+                            QStringLiteral("Primary-key replacement test"),
+                            {},
+                            workflowUser.value);
+                    check(primaryReplacementDraft.success,
+                          QStringLiteral("primary-key replacement draft"));
+                    const int itemCountBeforeReplace =
+                        scalar(QStringLiteral(
+                            "SELECT COUNT(*) FROM credit_note_items"));
+                    check(primaryReplacementDraft.success &&
+                              !replacementInsert(
+                                  addedDraftItem.value,
+                                  primaryReplacementDraft.value),
+                          QStringLiteral(
+                              "REPLACE cannot displace an issued item primary key"));
+                    check(scalar(QStringLiteral(
+                              "SELECT COUNT(*) FROM credit_note_items")) ==
+                              itemCountBeforeReplace,
+                          QStringLiteral(
+                              "rejected primary-key REPLACE preserves item count"));
+                    check(scalar(QStringLiteral(
+                              "SELECT COUNT(*) FROM credit_note_items "
+                              "WHERE id=") +
+                              QString::number(addedDraftItem.value) +
+                              QStringLiteral(" AND credit_note_id=") +
+                              QString::number(draftCredit.value)) == 1,
+                          QStringLiteral(
+                              "rejected primary-key REPLACE preserves issued owner"));
+
+                    QSqlQuery issuedItemUpdate(fixture.connection());
+                    issuedItemUpdate.prepare(QStringLiteral(
+                        "UPDATE credit_note_items SET invoice_item_id=:other "
+                        "WHERE id=:id;"));
+                    issuedItemUpdate.bindValue(
+                        QStringLiteral(":other"),
+                        partialItems.value.front().id());
+                    issuedItemUpdate.bindValue(
+                        QStringLiteral(":id"), addedDraftItem.value);
+                    check(!issuedItemUpdate.exec(),
+                          QStringLiteral("issued credit item UPDATE is rejected"));
+                    QSqlQuery issuedItemDelete(fixture.connection());
+                    issuedItemDelete.prepare(QStringLiteral(
+                        "DELETE FROM credit_note_items WHERE id=:id;"));
+                    issuedItemDelete.bindValue(
+                        QStringLiteral(":id"), addedDraftItem.value);
+                    check(!issuedItemDelete.exec(),
+                          QStringLiteral("issued credit item DELETE is rejected"));
+
+                    QSqlQuery upsertIssued(fixture.connection());
+                    upsertIssued.prepare(QStringLiteral(
+                        "INSERT INTO credit_note_items("
+                        "id,credit_note_id,invoice_item_id,product_id,"
+                        "product_description,quantity,unit_selling_price_minor,"
+                        "tax_rate_basis_points,discount_minor,line_total_minor) "
+                        "VALUES(:id,:credit,:invoice_item,:product,:description,"
+                        "1,:unit,:tax,0,:line) "
+                        "ON CONFLICT(id) DO UPDATE SET quantity=2;"));
+                    upsertIssued.bindValue(
+                        QStringLiteral(":id"), addedDraftItem.value);
+                    upsertIssued.bindValue(
+                        QStringLiteral(":credit"), replacementDraft.value);
+                    upsertIssued.bindValue(
+                        QStringLiteral(":invoice_item"), originalItem.id());
+                    upsertIssued.bindValue(
+                        QStringLiteral(":product"), originalItem.productId());
+                    upsertIssued.bindValue(
+                        QStringLiteral(":description"),
+                        originalItem.productDescription());
+                    upsertIssued.bindValue(
+                        QStringLiteral(":unit"),
+                        originalItem.unitSellingPriceMinor());
+                    upsertIssued.bindValue(
+                        QStringLiteral(":tax"),
+                        originalItem.taxRateBasisPoints());
+                    upsertIssued.bindValue(
+                        QStringLiteral(":line"),
+                        originalItem.unitSellingPriceMinor());
+                    check(!upsertIssued.exec(),
+                          QStringLiteral("UPSERT cannot modify an issued item"));
+                    check(scalar(QStringLiteral(
+                              "SELECT quantity FROM credit_note_items WHERE id=") +
+                              QString::number(addedDraftItem.value)) == 1,
+                          QStringLiteral("rejected UPSERT preserves issued item"));
+                }
+                check(credits.issueCreditNote(replacementDraft.value).success,
+                      QStringLiteral("replacement-test draft issues normally"));
+            }
+
+            check(documents.voidCreditNote(
+                      draftCredit.value, workflowUser.value).success,
+                  QStringLiteral("issued lifecycle note can be voided"));
+            check(!credits.issueCreditNote(draftCredit.value).success,
+                  QStringLiteral("voided credit note cannot be reissued"));
+            const auto afterLifecycleVoid = credits.createCreditNote(
+                QStringLiteral("CN-TASK33-AFTER-VOID"),
+                invoice.value,
+                workflowCustomer.value,
+                0,
+                0,
+                QStringLiteral("2026-12-28"),
+                QStringLiteral("DRAFT"),
+                250,
+                25,
+                0,
+                275,
+                QStringLiteral("Credit quantity released"),
+                {},
+                workflowUser.value);
+            if (afterLifecycleVoid.success) {
+                const auto addedAfterVoid = credits.addCreditNoteItem(
+                    afterLifecycleVoid.value, originalItem.id(),
+                    originalItem.productId(),
+                    originalItem.productDescription(), 1,
+                    originalItem.unitSellingPriceMinor(),
+                    originalItem.taxRateBasisPoints(), 0);
+                check(addedAfterVoid.success &&
+                          credits.issueCreditNote(afterLifecycleVoid.value).success,
+                      QStringLiteral("voided quantity can be credited again"));
+            } else {
+                check(false, QStringLiteral("post-void draft creation"));
+            }
+        }
+
+        const auto concurrentSale = trades.postSale(
+            QStringLiteral("S-TASK33-CONCURRENT"),
+            workflowCustomer.value,
+            workflowUser.value,
+            QStringLiteral("2026-12-28"),
+            {{workflowProduct.value, 1, 250, 0, 0}},
+            QStringLiteral("Independent credit issuance test"));
+        check(concurrentSale.success,
+              QStringLiteral("concurrency test sale"));
+        if (concurrentSale.success) {
+            const auto concurrentInvoice = documents.issueInvoice(
+                concurrentSale.value,
+                QStringLiteral("INV-TASK33-CONCURRENT"),
+                QStringLiteral("2026-12-28"),
+                QStringLiteral("2027-01-28"),
+                QStringLiteral("Concurrency test invoice"),
+                workflowUser.value);
+            check(concurrentInvoice.success,
+                  QStringLiteral("concurrency test invoice"));
+            if (concurrentInvoice.success) {
+                const auto concurrentItems =
+                    invoices.findItemsByInvoiceId(concurrentInvoice.value);
+                check(concurrentItems.success &&
+                          concurrentItems.value.size() == 1,
+                      QStringLiteral("concurrency test invoice item"));
+                if (concurrentItems.success &&
+                    concurrentItems.value.size() == 1) {
+                    verifyIndependentCreditIssuance(
+                        fixture.databasePath(),
+                        concurrentInvoice.value,
+                        concurrentItems.value.front().id(),
+                        workflowCustomer.value,
+                        workflowUser.value,
+                        workflowProduct.value,
+                        concurrentItems.value.front().productDescription(),
+                        concurrentItems.value.front().unitSellingPriceMinor());
+                }
+            }
+        }
 
         const auto salePayment = documents.recordPayment(
             sale.value, 0, QStringLiteral("PAY-TASK30-3-SALE"),
@@ -2372,8 +3208,8 @@ int main(int argc, char** argv)
               QStringLiteral("audit unauthenticated recording denied"));
 
         std::vector<Migration> registered = integrationMigrations();
-        check(registered.size() == 13,
-              QStringLiteral("migration registration count 12"));
+        check(registered.size() == 15,
+              QStringLiteral("migration registration count 15"));
         std::vector<int> migrationVersions;
         for (const Migration& migration : registered) {
             migrationVersions.push_back(migration.version);
@@ -2386,13 +3222,17 @@ int main(int argc, char** argv)
             }
         }
         check(migrationVersionsValid,
-              QStringLiteral("migration versions ordered 1 through 13"));
+              QStringLiteral("migration versions ordered 1 through 15"));
         check(fixture.migrations().isMigrationApplied(12),
               QStringLiteral("migration 12 recorded"));
         check(fixture.migrations().isMigrationApplied(13),
               QStringLiteral("migration 13 recorded"));
-        check(fixture.migrations().currentVersion() == 13,
-              QStringLiteral("migration current version 13"));
+        check(fixture.migrations().isMigrationApplied(14),
+              QStringLiteral("migration 14 recorded"));
+        check(fixture.migrations().isMigrationApplied(15),
+              QStringLiteral("migration 15 recorded"));
+        check(fixture.migrations().currentVersion() == 15,
+              QStringLiteral("migration current version 15"));
 
         const int roleCountBeforeReplay =
             scalar(QStringLiteral("SELECT COUNT(*) FROM roles"));
@@ -2412,7 +3252,7 @@ int main(int argc, char** argv)
               QStringLiteral("post-workflow migration replay succeeds"));
         check(scalar(QStringLiteral("SELECT COUNT(*) FROM schema_migrations")) ==
                   migrationCountBeforeReplay &&
-                  migrationCountBeforeReplay == 13,
+                  migrationCountBeforeReplay == 15,
               QStringLiteral("post-workflow replay has no duplicate migrations"));
         check(scalar(QStringLiteral("SELECT COUNT(*) FROM roles")) ==
                   roleCountBeforeReplay,
@@ -2462,8 +3302,8 @@ int main(int argc, char** argv)
               QStringLiteral("failed migration not recorded"));
         check(fixture.migrations().applyMigrations(registered),
               QStringLiteral("valid migration recovery succeeds"));
-        check(fixture.migrations().currentVersion() == 13,
-              QStringLiteral("recovery leaves migration version 12"));
+        check(fixture.migrations().currentVersion() == 15,
+              QStringLiteral("recovery leaves migration version 15"));
 
         QSqlQuery invalidUserInsert(fixture.connection());
         check(!invalidUserInsert.exec(QStringLiteral(
@@ -2538,6 +3378,8 @@ int main(int argc, char** argv)
             QStringLiteral("idx_refunds_original_payment_id"),
             QStringLiteral("idx_invoices_sale_id"),
             QStringLiteral("idx_credit_notes_invoice_id"),
+            QStringLiteral(
+                "idx_credit_note_items_credit_invoice_unique"),
             QStringLiteral("idx_inventory_movements_product_id"),
             QStringLiteral("idx_audit_logs_user_id"),
             QStringLiteral("idx_application_settings_updated_by")
@@ -2560,6 +3402,12 @@ int main(int argc, char** argv)
             QStringLiteral("trg_inventory_prevent_movement_update"),
             QStringLiteral("trg_inventory_prevent_movement_delete"),
             QStringLiteral("trg_credit_note_items_quantity_limit"),
+            QStringLiteral("trg_credit_notes_require_draft_insert"),
+            QStringLiteral("trg_credit_notes_validate_transition"),
+            QStringLiteral("trg_credit_note_items_require_draft"),
+            QStringLiteral("trg_credit_note_items_prevent_replace"),
+            QStringLiteral("trg_credit_note_items_prevent_update"),
+            QStringLiteral("trg_credit_note_items_prevent_delete"),
             QStringLiteral("trg_application_settings_validate_value"),
             QStringLiteral("trg_application_settings_validate_update"),
             QStringLiteral("trg_application_settings_touch_updated_at")

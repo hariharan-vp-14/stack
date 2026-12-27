@@ -3,12 +3,18 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QVariant>
+#include <utility>
 namespace smartstock {
+AuditRepository::AuditRepository(QString connectionName)
+    : m_connectionName(std::move(connectionName))
+{
+}
+
 RepositoryResult<void> AuditRepository::append(int user,const QString& action,
     const QString& entity,int id,const QString& details) const
 {
     using R=RepositoryResult<void>;
-    QSqlDatabase db=QSqlDatabase::database(QStringLiteral("smartstock"),false);
+    QSqlDatabase db=QSqlDatabase::database(m_connectionName,false);
     if (!db.isOpen()) return R::failureResult(QStringLiteral("Database is not open."));
     QSqlQuery q(db);
     q.prepare(QStringLiteral("INSERT INTO audit_logs(user_id,action,entity_type,entity_id,details) VALUES(:user,:action,:entity,:id,:details)"));
@@ -23,7 +29,7 @@ RepositoryResult<void> AuditRepository::append(int user,const QString& action,
 RepositoryResult<QList<AuditEntry>> AuditRepository::findAll() const
 {
     using R=RepositoryResult<QList<AuditEntry>>;
-    QSqlDatabase db=QSqlDatabase::database(QStringLiteral("smartstock"),false);
+    QSqlDatabase db=QSqlDatabase::database(m_connectionName,false);
     if (!db.isOpen()) return R::failureResult(QStringLiteral("Database is not open."));
     QSqlQuery q(db);
     if (!q.exec(QStringLiteral("SELECT id,user_id,action,entity_type,entity_id,details,created_at FROM audit_logs ORDER BY id DESC")))

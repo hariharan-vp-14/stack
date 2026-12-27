@@ -1,6 +1,7 @@
 #pragma once
 #include "smartstock/repositories/RepositoryResult.h"
 #include <QList>
+#include <QString>
 namespace smartstock {
 struct AuditEntry {
     int id=0;
@@ -13,8 +14,11 @@ struct AuditEntry {
 };
 class AuditRepository {
 public:
+    explicit AuditRepository(QString connectionName=QStringLiteral("smartstock"));
     [[nodiscard]] RepositoryResult<void> append(int userId,const QString& action,
         const QString& entityType,int entityId,const QString& details={}) const;
     [[nodiscard]] RepositoryResult<QList<AuditEntry>> findAll() const;
+private:
+    QString m_connectionName;
 };
 }

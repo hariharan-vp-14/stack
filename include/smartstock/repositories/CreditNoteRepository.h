@@ -16,6 +16,7 @@ public:
  RepositoryResult<std::vector<CreditNote>> findByInvoiceId(int)const;
  RepositoryResult<std::vector<CreditNote>> findByStatus(const QString&)const;
  RepositoryResult<std::vector<CreditNoteItem>> findItemsByCreditNoteId(int)const;
+ RepositoryResult<void> issueCreditNote(int);
  RepositoryResult<void> updateCreditNote(int,const QString&,int,int,int,int,const QString&,const QString&,qlonglong,qlonglong,qlonglong,qlonglong,const QString&,const QString&);
  RepositoryResult<int> addCreditNoteItem(int,int,int,const QString&,int,qlonglong,int,qlonglong);
  RepositoryResult<void> updateCreditNoteItem(int,int,int,const QString&,int,qlonglong,int,qlonglong);
