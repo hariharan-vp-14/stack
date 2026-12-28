@@ -15,8 +15,12 @@
 #include "smartstock/database/migrations/CreditQuantityIntegrityMigration.h"
 #include "smartstock/database/migrations/CreditQuantityBoundaryMigration.h"
 #include "smartstock/database/migrations/CreditNoteLifecycleMigration.h"
+#include "smartstock/database/migrations/CreditNoteIntegrityMigration.h"
+#include "smartstock/database/migrations/AuditLogReplaceProtectionMigration.h"
+#include "smartstock/database/migrations/ApplicationSettingsRecursiveTriggerMigration.h"
 #include "smartstock/repositories/ApplicationSettingsRepository.h"
 #include "smartstock/services/AuthenticationService.h"
+#include "smartstock/services/AuthorizationService.h"
 #include "smartstock/services/TradeService.h"
 #include "smartstock/services/DocumentService.h"
 #include "smartstock/repositories/InvoiceRepository.h"
@@ -68,11 +72,14 @@ int main(int argc, char** argv)
         ApplicationSettingsValidationMigration::migration(),
         CreditQuantityIntegrityMigration::migration(),
         CreditQuantityBoundaryMigration::migration(),
-        CreditNoteLifecycleMigration::migration()};
+        CreditNoteLifecycleMigration::migration(),
+        CreditNoteIntegrityMigration::migration(),
+        AuditLogReplaceProtectionMigration::migration(),
+        ApplicationSettingsRecursiveTriggerMigration::migration()};
     if (!migrations.initialize() || !migrations.applyMigrations(list)) {
         qCritical() << migrations.lastError(); return 1;
     }
-    check(scalar(QStringLiteral("SELECT COUNT(*) FROM schema_migrations"))==15,QStringLiteral("migrations"));
+    check(scalar(QStringLiteral("SELECT COUNT(*) FROM schema_migrations"))==18,QStringLiteral("migrations"));
     AuthenticationService auth;
     check(auth.needsAdministrator().value,QStringLiteral("initial setup available"));
     check(!auth.createFirstAdministrator(QStringLiteral("Admin"),QStringLiteral("admin@example.com"),QStringLiteral("short")).success,QStringLiteral("weak password rejected"));
@@ -135,12 +142,15 @@ int main(int argc, char** argv)
     const auto supplier=SupplierRepository().createSupplier(QStringLiteral("Test supplier"),{},{},{},{},{},{});
     check(supplier.success,supplier.error);
     if (!supplier.success) return 1;
-    TradeService trades;
+    AuthorizationService documentAuthorization;
+    check(documentAuthorization.establishSession(admin.value).success,
+          QStringLiteral("document administrator session"));
+    TradeService trades(documentAuthorization);
     const auto sale=trades.postSale(QStringLiteral("S-1"),0,admin.value.id(),QStringLiteral("2026-01-01"),{{product.value,2,250,1000,0}},{});
     check(sale.success,sale.error);
     check(scalar(QStringLiteral("SELECT stock_quantity FROM products WHERE sku='TEST-1'"))==3,QStringLiteral("sale stock"));
     check(scalar(QStringLiteral("SELECT total_minor FROM sales WHERE reference_number='S-1'"))==550,QStringLiteral("sale total"));
-    DocumentService documents;
+    DocumentService documents(documentAuthorization);
     const auto invoice=documents.issueInvoice(sale.value,QStringLiteral("INV-1"),QStringLiteral("2026-01-01"),{},{},admin.value.id());
     check(invoice.success,invoice.error);
     check(scalar(QStringLiteral("SELECT COUNT(*) FROM invoice_items"))==1,QStringLiteral("invoice items copied"));
@@ -179,15 +189,17 @@ int main(int argc, char** argv)
     const auto saleItems=SalesRepository().findItemsBySaleId(sale.value);
     if (saleItems.success && !saleItems.value.empty()) {
         const int item=saleItems.value.front().id();
-        auto ret=ReturnService().complete(false,sale.value,admin.value.id(),QStringLiteral("SR-1"),QStringLiteral("2026-01-02"),QStringLiteral("Test"),{{item,1}});
+        ReturnService returns(documentAuthorization);
+        auto ret=returns.complete(false,sale.value,admin.value.id(),QStringLiteral("SR-1"),QStringLiteral("2026-01-02"),QStringLiteral("Test"),{{item,1}});
         check(ret.success,ret.error);
         check(scalar(QStringLiteral("SELECT stock_quantity FROM products WHERE sku='TEST-1'"))==8,QStringLiteral("sales return stock"));
-        check(!ReturnService().complete(false,sale.value,admin.value.id(),QStringLiteral("SR-2"),QStringLiteral("2026-01-02"),QStringLiteral("Test"),{{item,2}}).success,QStringLiteral("cumulative return rejected"));
+        check(!returns.complete(false,sale.value,admin.value.id(),QStringLiteral("SR-2"),QStringLiteral("2026-01-02"),QStringLiteral("Test"),{{item,2}}).success,QStringLiteral("cumulative return rejected"));
     } else check(false,QStringLiteral("sale items available"));
     if (purchase.success) {
         const auto purchaseItems=PurchaseRepository().findItemsByPurchaseId(purchase.value);
         if (purchaseItems.success && !purchaseItems.value.empty()) {
-            auto ret=ReturnService().complete(true,purchase.value,admin.value.id(),QStringLiteral("PR-1"),QStringLiteral("2026-01-02"),QStringLiteral("Test"),{{purchaseItems.value.front().id(),2}});
+            ReturnService returns(documentAuthorization);
+            auto ret=returns.complete(true,purchase.value,admin.value.id(),QStringLiteral("PR-1"),QStringLiteral("2026-01-02"),QStringLiteral("Test"),{{purchaseItems.value.front().id(),2}});
             check(ret.success,ret.error);
             check(scalar(QStringLiteral("SELECT stock_quantity FROM products WHERE sku='TEST-1'"))==6,QStringLiteral("purchase return stock"));
         } else check(false,QStringLiteral("purchase items available"));
@@ -205,6 +217,49 @@ int main(int argc, char** argv)
     check(auth.resetPassword(admin.value.id(),QStringLiteral("A replacement test password")).success,QStringLiteral("password reset"));
     check(!auth.authenticate(QStringLiteral("admin@example.com"),QStringLiteral("A long test password 123")).success,QStringLiteral("old password rejected"));
     check(auth.authenticate(QStringLiteral("admin@example.com"),QStringLiteral("A replacement test password")).success,QStringLiteral("new password accepted"));
+    const auto overflowInvoiceItems =
+        InvoiceRepository().findItemsByInvoiceId(invoice.value);
+    bool overflowFixtureReady =
+        overflowInvoiceItems.success && !overflowInvoiceItems.value.empty();
+    if (overflowFixtureReady) {
+        QSqlQuery injectOverflow(QSqlDatabase::database(
+            QStringLiteral("smartstock")));
+        overflowFixtureReady =
+            injectOverflow.exec(QStringLiteral(
+                "DROP TRIGGER trg_invoice_items_prevent_update;")) &&
+            injectOverflow.exec(QStringLiteral(
+                "DROP TRIGGER trg_invoice_items_quantity_supported_update;")) &&
+            injectOverflow.exec(QStringLiteral(
+                "UPDATE invoice_items SET unit_selling_price_minor="
+                "9223372036854775807 WHERE id=%1;")
+                    .arg(overflowInvoiceItems.value.front().id()));
+    }
+    check(overflowFixtureReady,
+          QStringLiteral("seed disposable full-credit overflow fixture"));
+    if (overflowFixtureReady) {
+        const int creditCountBeforeOverflow =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes"));
+        const int creditAuditCountBeforeOverflow =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM audit_logs "
+                "WHERE entity_type='CREDIT_NOTE'"));
+        check(!documents.creditEntireInvoice(
+                   invoice.value,
+                   QStringLiteral("CN-OVERFLOW"),
+                   QStringLiteral("2026-01-02"),
+                   QStringLiteral("Overflow regression"),
+                   admin.value.id()).success,
+              QStringLiteral("full-credit multiplication overflow rejected"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM credit_notes")) ==
+                  creditCountBeforeOverflow &&
+                  scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM audit_logs "
+                      "WHERE entity_type='CREDIT_NOTE'")) ==
+                      creditAuditCountBeforeOverflow,
+              QStringLiteral(
+                  "full-credit overflow leaves no note or audit mutation"));
+    }
     QSqlQuery fk(QSqlDatabase::database(QStringLiteral("smartstock")));
     check(fk.exec(QStringLiteral("PRAGMA foreign_key_check")) && !fk.next(),QStringLiteral("foreign keys"));
     fk.finish();

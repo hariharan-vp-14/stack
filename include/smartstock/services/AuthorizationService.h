@@ -24,6 +24,7 @@ public:
     [[nodiscard]] RepositoryResult<bool> isAdministrator() const;
     [[nodiscard]] RepositoryResult<bool> isEmployee() const;
     [[nodiscard]] RepositoryResult<void> requireAuthenticated() const;
+    [[nodiscard]] RepositoryResult<void> requireActor(int actorId) const;
     [[nodiscard]] RepositoryResult<void> requireAdministrator() const;
 
 private:

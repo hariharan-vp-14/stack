@@ -4,6 +4,7 @@
 #include "smartstock/repositories/PurchaseRepository.h"
 #include "smartstock/repositories/SalesReturnRepository.h"
 #include "smartstock/repositories/PurchaseReturnRepository.h"
+#include "smartstock/services/AuthorizationService.h"
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSet>
@@ -14,10 +15,26 @@ namespace {
 struct Original { int id, quantity; qlonglong price; int rate; qlonglong discount; };
 struct Calculated { int id, quantity; qlonglong price; int rate; qlonglong discount; };
 }
+
+ReturnService::ReturnService(AuthorizationService& authorization)
+    : m_authorization(authorization)
+{
+}
+
 RepositoryResult<int> ReturnService::complete(bool purchase,int sourceId,int userId,
     const QString& ref,const QString& date,const QString& reason,const QList<ReturnLine>& lines) const
 {
     using R=RepositoryResult<int>;
+    const auto actorAuthorization = m_authorization.requireActor(userId);
+    if (!actorAuthorization.success) {
+        return R::failureResult(actorAuthorization.error);
+    }
+    if (purchase) {
+        const auto administrator = m_authorization.requireAdministrator();
+        if (!administrator.success) {
+            return R::failureResult(administrator.error);
+        }
+    }
     if (lines.isEmpty() || reason.trimmed().isEmpty()) return R::failureResult(QStringLiteral("Items and a reason are required."));
     QSqlDatabase db=QSqlDatabase::database(QStringLiteral("smartstock"),false);
     if (!db.isOpen() || !db.transaction()) return R::failureResult(QStringLiteral("Cannot start return transaction."));

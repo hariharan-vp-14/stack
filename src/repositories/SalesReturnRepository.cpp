@@ -59,7 +59,7 @@ RepositoryResult<int> SalesReturnRepository::createSalesReturn(const QString& re
     if(!sale.next()) return RepositoryResult<int>::failureResult("The referenced sale does not exist.");
     if(sale.value(1).toString()!=QStringLiteral("COMPLETED")) return RepositoryResult<int>::failureResult("Sales returns require a completed sale.");
     int customer=sale.value(0).isNull()?0:sale.value(0).toInt();
-    QSqlQuery user(d); user.prepare("SELECT 1 FROM users WHERE id=:id"); user.bindValue(":id",createdBy);
+    QSqlQuery user(d); user.prepare("SELECT 1 FROM users WHERE id=:id AND is_active=1"); user.bindValue(":id",createdBy);
     if(!user.exec()||!user.next()) return RepositoryResult<int>::failureResult("The referenced user does not exist.");
     if(!beginRepositorySavepoint(d)) return RepositoryResult<int>::failureResult("Failed to start sales return transaction.");
     QSqlQuery q(d);

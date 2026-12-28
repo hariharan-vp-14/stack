@@ -15,6 +15,9 @@
 #include "smartstock/database/migrations/CreditQuantityIntegrityMigration.h"
 #include "smartstock/database/migrations/CreditQuantityBoundaryMigration.h"
 #include "smartstock/database/migrations/CreditNoteLifecycleMigration.h"
+#include "smartstock/database/migrations/CreditNoteIntegrityMigration.h"
+#include "smartstock/database/migrations/AuditLogReplaceProtectionMigration.h"
+#include "smartstock/database/migrations/ApplicationSettingsRecursiveTriggerMigration.h"
 #include "smartstock/repositories/RoleRepository.h"
 #include "smartstock/repositories/UserRepository.h"
 #include "smartstock/repositories/CategoryRepository.h"
@@ -51,6 +54,7 @@
 #include <QTemporaryDir>
 #include <QSqlError>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <algorithm>
 #include <vector>
@@ -89,7 +93,10 @@ std::vector<Migration> integrationMigrations()
         ApplicationSettingsValidationMigration::migration(),
         CreditQuantityIntegrityMigration::migration(),
         CreditQuantityBoundaryMigration::migration(),
-        CreditNoteLifecycleMigration::migration()
+        CreditNoteLifecycleMigration::migration(),
+        CreditNoteIntegrityMigration::migration(),
+        AuditLogReplaceProtectionMigration::migration(),
+        ApplicationSettingsRecursiveTriggerMigration::migration()
     };
 }
 
@@ -196,7 +203,9 @@ void verifyCreditNoteLifecycleMigration()
 {
     const std::vector<Migration> migrations = integrationMigrations();
     std::vector<Migration> throughVersion14 = migrations;
-    throughVersion14.pop_back();
+    throughVersion14.resize(14);
+    std::vector<Migration> throughVersion15 = migrations;
+    throughVersion15.resize(15);
 
     QTemporaryDir validDirectory;
     check(validDirectory.isValid(),
@@ -248,7 +257,7 @@ void verifyCreditNoteLifecycleMigration()
             check(ready,
                   QStringLiteral("seed valid pre-migration credit-note records"));
             if (ready) {
-                check(manager.applyMigrations(migrations),
+                check(manager.applyMigrations(throughVersion15),
                       QStringLiteral("migration 15 preserves valid historical data"));
                 QSqlQuery preserved(connection);
                 check(preserved.exec(QStringLiteral(
@@ -265,7 +274,7 @@ void verifyCreditNoteLifecycleMigration()
                           preserved.value(5).toInt() == 1,
                       QStringLiteral("migration 15 copies historical rows unchanged"));
                 check(manager.currentVersion() == 15 &&
-                          manager.applyMigrations(migrations) &&
+                          manager.applyMigrations(throughVersion15) &&
                           manager.currentVersion() == 15,
                       QStringLiteral("migration 15 replay is idempotent"));
 
@@ -354,7 +363,7 @@ void verifyCreditNoteLifecycleMigration()
             check(ready,
                   QStringLiteral("seed historical empty issued header"));
             if (ready) {
-                check(!manager.applyMigrations(migrations),
+                check(!manager.applyMigrations(throughVersion15),
                       QStringLiteral("migration 15 rejects empty issued history"));
                 check(manager.currentVersion() == 14 &&
                           !manager.isMigrationApplied(15),
@@ -377,6 +386,242 @@ void verifyCreditNoteLifecycleMigration()
                           rolledBackTemp.value(0).toInt() == 0,
                       QStringLiteral(
                           "failed migration 15 rolls back temporary objects"));
+            }
+        }
+    }
+}
+
+void verifyCreditNoteIntegrityMigration()
+{
+    const std::vector<Migration> migrations = integrationMigrations();
+    std::vector<Migration> throughVersion15 = migrations;
+    throughVersion15.resize(15);
+
+    QTemporaryDir validDirectory;
+    check(validDirectory.isValid(),
+          QStringLiteral("migration 16 valid-data temp directory"));
+    if (!validDirectory.isValid()) {
+        return;
+    }
+
+    {
+        const QString connectionName =
+            QStringLiteral("migration16_valid_data");
+        DatabaseManager database(
+            connectionName,
+            validDirectory.filePath(QStringLiteral("valid.db")));
+        MigrationManager manager(connectionName);
+        bool ready = database.open() &&
+                     manager.initialize() &&
+                     manager.applyMigrations(throughVersion15);
+        check(ready,
+              QStringLiteral("migration 16 valid fixture to version 15"));
+        if (ready) {
+            QSqlDatabase connection =
+                QSqlDatabase::database(connectionName, false);
+            QSqlQuery seed(connection);
+            ready = seed.exec(QStringLiteral("PRAGMA foreign_keys=OFF;")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO invoices("
+                    "id,invoice_number,sale_id,issue_date,status,subtotal_minor,"
+                    "tax_minor,discount_minor,total_minor) VALUES("
+                    "6101,'M16-VALID-INV',6101,'2026-01-01','DRAFT',2,0,0,2);")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO invoice_items("
+                    "id,invoice_id,product_description,quantity,"
+                    "unit_selling_price_minor,tax_rate_basis_points,"
+                    "discount_minor,line_total_minor) VALUES("
+                    "6102,6101,'M16 valid item',2,1,0,0,2);")) &&
+                seed.exec(QStringLiteral(
+                    "UPDATE invoices SET status='ISSUED' WHERE id=6101;")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO credit_notes("
+                    "id,credit_note_number,invoice_id,issue_date,status,"
+                    "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                    "reason,created_by) VALUES("
+                    "6103,'M16-VALID-CN',6101,'2026-01-02','DRAFT',"
+                    "1,0,0,1,'Valid migration fixture',1);")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO credit_note_items("
+                    "id,credit_note_id,invoice_item_id,product_description,"
+                    "quantity,unit_selling_price_minor,tax_rate_basis_points,"
+                    "discount_minor,line_total_minor) VALUES("
+                    "6104,6103,6102,'M16 valid item',1,1,0,0,1);")) &&
+                seed.exec(QStringLiteral(
+                    "UPDATE credit_notes SET status='ISSUED' WHERE id=6103;"));
+            check(ready,
+                  QStringLiteral("seed valid migration 16 historical records: %1")
+                      .arg(seed.lastError().text()));
+            if (ready) {
+                check(manager.applyMigrations(migrations) &&
+                          manager.currentVersion() == 18,
+                      QStringLiteral("migration 16 preserves valid history"));
+                QSqlQuery preserved(connection);
+                check(preserved.exec(QStringLiteral(
+                          "SELECT cn.status,cni.id,cni.quantity,"
+                          "typeof(cni.quantity) "
+                          "FROM credit_notes cn JOIN credit_note_items cni "
+                          "ON cni.credit_note_id=cn.id WHERE cn.id=6103;")) &&
+                          preserved.next() &&
+                          preserved.value(0).toString() ==
+                              QStringLiteral("ISSUED") &&
+                          preserved.value(1).toInt() == 6104 &&
+                          preserved.value(2).toInt() == 1 &&
+                          preserved.value(3).toString() ==
+                              QStringLiteral("integer"),
+                      QStringLiteral("migration 16 preserves integer item values"));
+                check(manager.applyMigrations(migrations) &&
+                          manager.currentVersion() == 18,
+                      QStringLiteral("migration 16 replay is idempotent"));
+
+                QSqlQuery boundarySeed(connection);
+                const bool boundaryReady =
+                    boundarySeed.exec(QStringLiteral(
+                        "INSERT INTO invoices("
+                        "id,invoice_number,sale_id,issue_date,status,"
+                        "subtotal_minor,tax_minor,discount_minor,total_minor) "
+                        "VALUES(6110,'M16-BOUNDARY-INV',6110,"
+                        "'2026-01-01','DRAFT',0,0,0,0);")) &&
+                    boundarySeed.exec(QStringLiteral(
+                        "INSERT INTO invoice_items("
+                        "id,invoice_id,product_description,quantity,"
+                        "unit_selling_price_minor,tax_rate_basis_points,"
+                        "discount_minor,line_total_minor) VALUES("
+                        "6111,6110,'M16 integer boundary',2147483647,"
+                        "0,0,0,0);")) &&
+                    boundarySeed.exec(QStringLiteral(
+                        "INSERT INTO credit_notes("
+                        "id,credit_note_number,invoice_id,issue_date,status,"
+                        "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                        "reason,created_by) VALUES("
+                        "6112,'M16-BOUNDARY-CN',6110,'2026-01-02','DRAFT',"
+                        "0,0,0,0,'Integer boundary fixture',1);"));
+                check(boundaryReady,
+                      QStringLiteral("seed exact supported integer boundary"));
+                if (boundaryReady) {
+                    CreditNoteRepository boundaryCredits(connectionName);
+                    const auto boundaryItem = boundaryCredits.addCreditNoteItem(
+                        6112, 6111, 0, QStringLiteral("M16 integer boundary"),
+                        std::numeric_limits<int>::max(), 0, 0, 0);
+                    check(boundaryItem.success,
+                          QStringLiteral(
+                              "credit repository accepts exact INT_MAX quantity"));
+                    QSqlQuery boundaryValue(connection);
+                    check(boundaryValue.exec(QStringLiteral(
+                              "SELECT typeof(quantity),quantity FROM "
+                              "credit_note_items WHERE credit_note_id=6112;")) &&
+                              boundaryValue.next() &&
+                              boundaryValue.value(0).toString() ==
+                                  QStringLiteral("integer") &&
+                              boundaryValue.value(1).toInt() ==
+                                  std::numeric_limits<int>::max(),
+                          QStringLiteral(
+                              "exact INT_MAX quantity remains an integer"));
+
+                    const auto overflowItem = boundaryCredits.addCreditNoteItem(
+                        6112, 6111, 0, QStringLiteral("Overflow attempt"),
+                        2, std::numeric_limits<qlonglong>::max(), 0, 0);
+                    check(!overflowItem.success &&
+                              boundaryCredits.findItemsByCreditNoteId(6112)
+                                      .value.size() == 1,
+                          QStringLiteral(
+                              "credit repository rejects multiplication overflow"));
+                    QSqlQuery aboveBoundary(connection);
+                    check(!aboveBoundary.exec(QStringLiteral(
+                              "INSERT INTO invoice_items("
+                              "invoice_id,product_description,quantity,"
+                              "unit_selling_price_minor,tax_rate_basis_points,"
+                              "discount_minor,line_total_minor) VALUES("
+                              "6110,'Above integer boundary',2147483648,"
+                              "0,0,0,0);")),
+                          QStringLiteral(
+                              "invoice database rejects quantity above INT_MAX"));
+                }
+            }
+        }
+    }
+
+    QTemporaryDir invalidDirectory;
+    check(invalidDirectory.isValid(),
+          QStringLiteral("migration 16 invalid-data temp directory"));
+    if (!invalidDirectory.isValid()) {
+        return;
+    }
+
+    {
+        const QString connectionName =
+            QStringLiteral("migration16_invalid_data");
+        DatabaseManager database(
+            connectionName,
+            invalidDirectory.filePath(QStringLiteral("invalid.db")));
+        MigrationManager manager(connectionName);
+        bool ready = database.open() &&
+                     manager.initialize() &&
+                     manager.applyMigrations(throughVersion15);
+        check(ready,
+              QStringLiteral("migration 16 invalid fixture to version 15"));
+        if (ready) {
+            QSqlDatabase connection =
+                QSqlDatabase::database(connectionName, false);
+            QSqlQuery seed(connection);
+            ready = seed.exec(QStringLiteral("PRAGMA foreign_keys=OFF;")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO invoices("
+                    "id,invoice_number,sale_id,issue_date,status,subtotal_minor,"
+                    "tax_minor,discount_minor,total_minor) VALUES("
+                    "6201,'M16-INVALID-INV',6201,'2026-01-01','DRAFT',2,0,0,2);")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO invoice_items("
+                    "id,invoice_id,product_description,quantity,"
+                    "unit_selling_price_minor,tax_rate_basis_points,"
+                    "discount_minor,line_total_minor) VALUES("
+                    "6202,6201,'M16 invalid item',2,1,0,0,2);")) &&
+                seed.exec(QStringLiteral(
+                    "UPDATE invoices SET status='ISSUED' WHERE id=6201;")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO credit_notes("
+                    "id,credit_note_number,invoice_id,issue_date,status,"
+                    "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                    "reason,created_by) VALUES("
+                    "6203,'M16-INVALID-CN',6201,'2026-01-02','DRAFT',"
+                    "1,0,0,1,'Invalid migration fixture',1);")) &&
+                seed.exec(QStringLiteral(
+                    "INSERT INTO credit_note_items("
+                    "id,credit_note_id,invoice_item_id,product_description,"
+                    "quantity,unit_selling_price_minor,tax_rate_basis_points,"
+                    "discount_minor,line_total_minor) VALUES("
+                    "6204,6203,6202,'M16 invalid item',0.5,1,0,0,0);"));
+            check(ready,
+                  QStringLiteral("seed fractional historical item: %1")
+                      .arg(seed.lastError().text()));
+            if (ready) {
+                check(!manager.applyMigrations(migrations) &&
+                          manager.currentVersion() == 15 &&
+                          !manager.isMigrationApplied(16),
+                      QStringLiteral(
+                          "migration 16 rejects invalid history transactionally"));
+                QSqlQuery unchanged(connection);
+                check(unchanged.exec(QStringLiteral(
+                          "SELECT typeof(quantity),quantity FROM "
+                          "credit_note_items WHERE id=6204;")) &&
+                          unchanged.next() &&
+                          unchanged.value(0).toString() ==
+                              QStringLiteral("real") &&
+                          unchanged.value(1).toDouble() == 0.5,
+                      QStringLiteral(
+                          "failed migration preserves invalid history unchanged"));
+                QSqlQuery schema(connection);
+                check(schema.exec(QStringLiteral(
+                          "SELECT COUNT(*) FROM sqlite_master "
+                          "WHERE type='table' AND name IN "
+                          "('credit_note_items','credit_note_items_m16');")) &&
+                          schema.next() && schema.value(0).toInt() == 1 &&
+                          schema.exec(QStringLiteral(
+                              "SELECT 1 FROM sqlite_master "
+                              "WHERE type='table' AND name='credit_note_items';")) &&
+                          schema.next(),
+                      QStringLiteral(
+                          "failed migration leaves original table schema intact"));
             }
         }
     }
@@ -406,8 +651,24 @@ void verifyIndependentCreditIssuance(
         return;
     }
 
-    CreditNoteRepository creditsA(connectionA);
-    CreditNoteRepository creditsB(connectionB);
+    AuthorizationService authorizationA(connectionA);
+    AuthorizationService authorizationB(connectionB);
+    const auto actorA = UserRepository(connectionA).findById(userId);
+    const auto actorB = UserRepository(connectionB).findById(userId);
+    const bool authorizedA = actorA.success &&
+        authorizationA.establishSession(actorA.value).success;
+    const bool authorizedB = actorB.success &&
+        authorizationB.establishSession(actorB.value).success;
+    check(authorizedA && authorizedB,
+          QStringLiteral("independent connection administrator sessions"));
+    if (!authorizedA || !authorizedB) {
+        managerA.close();
+        managerB.close();
+        return;
+    }
+
+    CreditNoteRepository creditsA(authorizationA, connectionA);
+    CreditNoteRepository creditsB(authorizationB, connectionB);
     const auto draftA = creditsA.createCreditNote(
         QStringLiteral("CN-CONCURRENT-A"),
         invoiceId,
@@ -559,7 +820,12 @@ int main(int argc, char** argv)
 
     {
         RepositoryIntegrationFixture fixture;
-        check(fixture.initialize(), QStringLiteral("fixture initialization"));
+        const bool fixtureReady = fixture.initialize();
+        check(fixtureReady,
+              QStringLiteral("fixture initialization: %1").arg(fixture.error()));
+        if (!fixtureReady) {
+            return 1;
+        }
         if (!fixture.isValid()) {
             check(false, fixture.error());
             std::fprintf(
@@ -571,6 +837,7 @@ int main(int argc, char** argv)
         }
 
         verifyCreditNoteLifecycleMigration();
+        verifyCreditNoteIntegrityMigration();
 
         completedDatabasePath = fixture.databasePath();
         check(QFileInfo(completedDatabasePath).isFile(),
@@ -585,12 +852,16 @@ int main(int argc, char** argv)
                   pragma.next() &&
                   pragma.value(0).toInt() == 1,
               QStringLiteral("foreign key enforcement enabled"));
+        check(pragma.exec(QStringLiteral("PRAGMA recursive_triggers;")) &&
+                  pragma.next() &&
+                  pragma.value(0).toInt() == 1,
+              QStringLiteral("recursive trigger enforcement enabled"));
 
-        check(fixture.migrations().currentVersion() == 15,
-              QStringLiteral("current migration version 15"));
+        check(fixture.migrations().currentVersion() == 18,
+              QStringLiteral("current migration version 18"));
         check(scalar(QStringLiteral(
-                  "SELECT COUNT(*) FROM schema_migrations")) == 15,
-              QStringLiteral("all 15 migrations recorded"));
+                  "SELECT COUNT(*) FROM schema_migrations")) == 18,
+              QStringLiteral("all 18 migrations recorded"));
         check(scalar(QStringLiteral(
                   "SELECT COUNT(*) FROM schema_migrations "
                   "WHERE version=12 "
@@ -611,6 +882,11 @@ int main(int argc, char** argv)
                   "WHERE version=15 "
                   "AND name='introduce_credit_note_draft_lifecycle'")) == 1,
               QStringLiteral("migration 15 name and version"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM schema_migrations "
+                  "WHERE version=16 "
+                  "AND name='harden_credit_note_quantity_and_lifecycle'")) == 1,
+              QStringLiteral("migration 16 name and version"));
 
         check(tableExists(QStringLiteral("roles")),
               QStringLiteral("roles table available"));
@@ -672,8 +948,8 @@ int main(int argc, char** argv)
                   integrationMigrations()),
               QStringLiteral("migration replay without failure"));
         check(scalar(QStringLiteral(
-                  "SELECT COUNT(*) FROM schema_migrations")) == 15,
-              QStringLiteral("migration replay remains at 15 records"));
+                  "SELECT COUNT(*) FROM schema_migrations")) == 18,
+              QStringLiteral("migration replay remains at 18 records"));
         check(settingCountBefore ==
                   scalar(QStringLiteral(
                       "SELECT COUNT(*) FROM application_settings "
@@ -786,6 +1062,13 @@ int main(int argc, char** argv)
                 true);
         check(accountEmployee.success,
               QStringLiteral("account service employee creation"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM audit_logs WHERE user_id=") +
+                  QString::number(firstAdministrator.value.id()) +
+                  QStringLiteral(" AND entity_type='USER' AND action='CREATE' "
+                                 "AND entity_id=") +
+                  QString::number(accountEmployee.value)) == 1,
+              QStringLiteral("employee creation audit actor and entity"));
         const auto accountEmployeeRecord =
             UserRepository().findById(accountEmployee.value);
         check(accountEmployee.success &&
@@ -802,6 +1085,13 @@ int main(int argc, char** argv)
                 true);
         check(accountAdmin.success,
               QStringLiteral("account service administrator creation"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM audit_logs WHERE user_id=") +
+                  QString::number(firstAdministrator.value.id()) +
+                  QStringLiteral(" AND entity_type='USER' AND action='CREATE' "
+                                 "AND entity_id=") +
+                  QString::number(accountAdmin.value)) == 1,
+              QStringLiteral("administrator creation audit actor and entity"));
         const auto accountAdminRecord =
             UserRepository().findById(accountAdmin.value);
         check(accountAdmin.success &&
@@ -823,6 +1113,13 @@ int main(int argc, char** argv)
                   updatedAccountEmployee.value.fullName() ==
                       QStringLiteral("Task31.4 Updated Employee"),
               QStringLiteral("account service employee update persistence"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM audit_logs WHERE user_id=") +
+                  QString::number(firstAdministrator.value.id()) +
+                  QStringLiteral(" AND entity_type='USER' AND action='UPDATE' "
+                                 "AND entity_id=") +
+                  QString::number(accountEmployee.value)) == 1,
+              QStringLiteral("account update audit actor and entity"));
 
         check(!accountServiceForAdmin.updateAccount(
                   firstAdministrator.value.id(),
@@ -836,6 +1133,13 @@ int main(int argc, char** argv)
                   accountEmployee.value,
                   QStringLiteral("A task31.4 reset password")).success,
               QStringLiteral("account service password reset"));
+        check(scalar(QStringLiteral(
+                  "SELECT COUNT(*) FROM audit_logs WHERE user_id=") +
+                  QString::number(firstAdministrator.value.id()) +
+                  QStringLiteral(" AND entity_type='USER' "
+                                 "AND action='RESET_PASSWORD' AND entity_id=") +
+                  QString::number(accountEmployee.value)) == 1,
+              QStringLiteral("password reset audit actor and entity"));
         check(!accountServiceForAdmin.resetPassword(
                   accountEmployee.value,
                   QStringLiteral("short")).success,
@@ -846,6 +1150,72 @@ int main(int argc, char** argv)
                 QStringLiteral("A task31.4 reset password"));
         check(resetLogin.success,
               QStringLiteral("account service reset password login"));
+
+        QSqlQuery rejectCreateAudit(fixture.connection());
+        check(rejectCreateAudit.exec(QStringLiteral(
+                  "CREATE TEMP TRIGGER task34_reject_user_create_audit "
+                  "BEFORE INSERT ON audit_logs WHEN NEW.entity_type='USER' "
+                  "AND NEW.action='CREATE' BEGIN "
+                  "SELECT RAISE(ABORT,'test account create audit failure'); "
+                  "END;")),
+              QStringLiteral("account create audit failure injection"));
+        const int accountCountBeforeFailedCreate =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM users"));
+        check(!accountServiceForAdmin.createEmployee(
+                  QStringLiteral("Task34 Rolled Back Employee"),
+                  QStringLiteral("task34.rollback.employee@example.com"),
+                  QStringLiteral("A task34 rollback password"), true).success,
+              QStringLiteral("account creation audit failure rejected"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM users")) ==
+                      accountCountBeforeFailedCreate &&
+                  scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM users WHERE email="
+                      "'task34.rollback.employee@example.com'")) == 0,
+              QStringLiteral("account creation rolled back with audit failure"));
+        check(rejectCreateAudit.exec(QStringLiteral(
+                  "DROP TRIGGER task34_reject_user_create_audit;")),
+              QStringLiteral("remove account create audit failure injection"));
+
+        QSqlQuery rejectUpdateAudit(fixture.connection());
+        check(rejectUpdateAudit.exec(QStringLiteral(
+                  "CREATE TEMP TRIGGER task34_reject_user_update_audit "
+                  "BEFORE INSERT ON audit_logs WHEN NEW.entity_type='USER' "
+                  "AND NEW.action='UPDATE' BEGIN "
+                  "SELECT RAISE(ABORT,'test account update audit failure'); "
+                  "END;")),
+              QStringLiteral("account update audit failure injection"));
+        check(!accountServiceForAdmin.updateAccount(
+                  accountEmployee.value,
+                  QStringLiteral("Task34 Rolled Back Update"),
+                  QStringLiteral("task31.4.updated.employee@example.com"),
+                  employeeRole.value.id(), true).success,
+              QStringLiteral("account update audit failure rejected"));
+        check(UserRepository().findById(accountEmployee.value).value.fullName() ==
+                  QStringLiteral("Task31.4 Updated Employee"),
+              QStringLiteral("account update rolled back with audit failure"));
+        check(rejectUpdateAudit.exec(QStringLiteral(
+                  "DROP TRIGGER task34_reject_user_update_audit;")),
+              QStringLiteral("remove account update audit failure injection"));
+
+        QSqlQuery rejectResetAudit(fixture.connection());
+        check(rejectResetAudit.exec(QStringLiteral(
+                  "CREATE TEMP TRIGGER task34_reject_user_reset_audit "
+                  "BEFORE INSERT ON audit_logs WHEN NEW.entity_type='USER' "
+                  "AND NEW.action='RESET_PASSWORD' BEGIN "
+                  "SELECT RAISE(ABORT,'test password reset audit failure'); "
+                  "END;")),
+              QStringLiteral("password reset audit failure injection"));
+        check(!accountServiceForAdmin.resetPassword(
+                  accountEmployee.value,
+                  QStringLiteral("A failed reset password")).success,
+              QStringLiteral("password reset audit failure rejected"));
+        check(AuthenticationService().authenticate(
+                  QStringLiteral("task31.4.updated.employee@example.com"),
+                  QStringLiteral("A task31.4 reset password")).success,
+              QStringLiteral("password reset rolled back with audit failure"));
+        check(rejectResetAudit.exec(QStringLiteral(
+                  "DROP TRIGGER task34_reject_user_reset_audit;")),
+              QStringLiteral("remove password reset audit failure injection"));
 
         accountAuthorization.clearSession();
         check(!accountServiceForAdmin.createEmployee(
@@ -1532,6 +1902,51 @@ int main(int argc, char** argv)
             workflowRole.value.id(), true);
         check(workflowUser.success,
               QStringLiteral("workflow user creation"));
+        AuthorizationService employeeAuthorization;
+        const auto workflowEmployeeUser =
+            workflowUsers.findById(workflowUser.value);
+        check(workflowEmployeeUser.success &&
+                  employeeAuthorization.establishSession(
+                      workflowEmployeeUser.value).success,
+              QStringLiteral("workflow employee session"));
+        DocumentService employeeDocuments(employeeAuthorization);
+        const auto inactiveWorkflowUser = workflowUsers.createUser(
+            QStringLiteral("Inactive Task34 User"),
+            QStringLiteral("task34.inactive@example.com"),
+            QStringLiteral("inactive-hash"),
+            QStringLiteral("inactive-salt"),
+            workflowRole.value.id(),
+            false);
+        check(inactiveWorkflowUser.success,
+              QStringLiteral("inactive repository actor fixture"));
+        const int salesBeforeInactiveRepositoryCall =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM sales"));
+        check(!SalesRepository().createSale(
+                  QStringLiteral("S-TASK34-INACTIVE-ACTOR"),
+                  workflowCustomer.value,
+                  inactiveWorkflowUser.value,
+                  QStringLiteral("2026-12-26"),
+                  QStringLiteral("DRAFT"), 0, 0, 0, 0, {}).success,
+              QStringLiteral("sales repository rejects inactive audit actor"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM sales")) ==
+                  salesBeforeInactiveRepositoryCall,
+              QStringLiteral("inactive repository actor creates no sale"));
+        const auto workflowAdmin = workflowUsers.createUser(
+            QStringLiteral("Task33.6 Workflow Administrator"),
+            QStringLiteral("workflow33.admin@example.com"),
+            QStringLiteral("workflow-admin-hash"),
+            QStringLiteral("workflow-admin-salt"),
+            adminRole.value.id(),
+            true);
+        check(workflowAdmin.success,
+              QStringLiteral("credit workflow administrator creation"));
+        AuthorizationService creditAuthorization;
+        const auto workflowAdminUser =
+            workflowUsers.findById(workflowAdmin.value);
+        check(workflowAdminUser.success &&
+                  creditAuthorization.establishSession(
+                      workflowAdminUser.value).success,
+              QStringLiteral("credit workflow administrator session"));
 
         ProductRepository workflowProducts;
         const auto workflowProduct = workflowProducts.createProduct(
@@ -1543,7 +1958,33 @@ int main(int argc, char** argv)
         check(workflowProduct.success,
               QStringLiteral("workflow product creation"));
 
-        TradeService trades;
+        TradeService trades(employeeAuthorization);
+        TradeService adminTrades(creditAuthorization);
+        const int saleCountBeforeAuthorizationChecks =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM sales"));
+        const int purchaseCountBeforeAuthorizationChecks =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM purchases"));
+        check(!trades.postSale(
+                  QStringLiteral("S-TASK34-MISMATCHED-ACTOR"),
+                  workflowCustomer.value,
+                  workflowAdmin.value,
+                  QStringLiteral("2026-12-26"),
+                  {{workflowProduct.value, 1, 250, 0, 0}},
+                  QStringLiteral("Mismatched actor")).success,
+              QStringLiteral("trade service rejects mismatched actor"));
+        check(!trades.receivePurchase(
+                  QStringLiteral("P-TASK34-EMPLOYEE"),
+                  workflowSupplier.value,
+                  workflowUser.value,
+                  QStringLiteral("2026-12-26"),
+                  {{workflowProduct.value, 1, 100, 0, 0}},
+                  QStringLiteral("Employee purchase attempt")).success,
+              QStringLiteral("trade service rejects employee purchase"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM sales")) ==
+                      saleCountBeforeAuthorizationChecks &&
+                  scalar(QStringLiteral("SELECT COUNT(*) FROM purchases")) ==
+                      purchaseCountBeforeAuthorizationChecks,
+              QStringLiteral("rejected trade authorization has no mutations"));
         const auto sale = trades.postSale(
             QStringLiteral("S-TASK30-3"),
             workflowCustomer.value, workflowUser.value,
@@ -1561,8 +2002,8 @@ int main(int argc, char** argv)
                   saleRecord.value.totalMinor() == 550,
               QStringLiteral("workflow sale persistence and total"));
 
-        DocumentService documents;
-        const auto invoice = documents.issueInvoice(
+        DocumentService documents(creditAuthorization);
+        const auto invoice = employeeDocuments.issueInvoice(
             sale.value, QStringLiteral("INV-TASK30-3"),
             QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
             QStringLiteral("Task30.3 invoice"), workflowUser.value);
@@ -1577,18 +2018,376 @@ int main(int argc, char** argv)
                   invoiceRecord.value.saleId() == sale.value &&
                   invoiceRecord.value.totalMinor() == 550,
               QStringLiteral("invoice persistence and sale relationship"));
+        const auto replaceProbe = AuditRepository().append(
+            workflowAdmin.value,
+            QStringLiteral("TASK34_REPLACE_GUARD"),
+            QStringLiteral("AUDIT_TEST"),
+            1);
+        check(replaceProbe.success,
+              QStringLiteral("create audit replace guard fixture"));
+        QSqlQuery auditIdQuery(fixture.connection());
+        const bool auditIdReady = auditIdQuery.exec(QStringLiteral(
+            "SELECT id FROM audit_logs WHERE entity_type='AUDIT_TEST' "
+            "AND action='TASK34_REPLACE_GUARD' ORDER BY id DESC LIMIT 1;")) &&
+            auditIdQuery.next();
+        const int auditId = auditIdReady ? auditIdQuery.value(0).toInt() : 0;
+        check(auditIdReady,
+              QStringLiteral("find audit replace guard fixture"));
+        auditIdQuery.finish();
+        if (auditIdReady) {
+            check(scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' "
+                      "AND name='trg_audit_logs_prevent_replace'")) == 1,
+                  QStringLiteral("audit replace protection trigger installed"));
+            check(scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM audit_logs WHERE id=") +
+                      QString::number(auditId)) == 1,
+                  QStringLiteral("audit replace fixture row exists"));
+            QSqlQuery recursiveTriggerSetting(fixture.connection());
+            check(recursiveTriggerSetting.exec(QStringLiteral(
+                      "PRAGMA recursive_triggers;")) &&
+                      recursiveTriggerSetting.next() &&
+                      recursiveTriggerSetting.value(0).toInt() == 1,
+                  QStringLiteral("recursive triggers enabled for replace probe"));
+            recursiveTriggerSetting.finish();
+            QSqlQuery replaceAudit(fixture.connection());
+            check(!replaceAudit.exec(QStringLiteral(
+                      "INSERT OR REPLACE INTO audit_logs("
+                      "id,user_id,action,entity_type,entity_id) VALUES("
+                      "%1,%2,'REPLACED','AUDIT_TEST',2);")
+                          .arg(auditId)
+                          .arg(workflowAdmin.value)),
+                  QStringLiteral("audit INSERT OR REPLACE rejected"));
+            check(!replaceAudit.exec(QStringLiteral(
+                      "INSERT INTO audit_logs("
+                      "id,user_id,action,entity_type,entity_id) VALUES("
+                      "%1,%2,'UPSERTED','AUDIT_TEST',2) "
+                      "ON CONFLICT(id) DO UPDATE SET action=excluded.action;")
+                          .arg(auditId)
+                          .arg(workflowAdmin.value)),
+                  QStringLiteral("audit UPSERT rejected"));
+            QSqlQuery preservedAudit(fixture.connection());
+            check(preservedAudit.exec(QStringLiteral(
+                      "SELECT action FROM audit_logs WHERE id=%1;")
+                          .arg(auditId)) &&
+                      preservedAudit.next() &&
+                      preservedAudit.value(0).toString() ==
+                          QStringLiteral("TASK34_REPLACE_GUARD"),
+                  QStringLiteral("audit row preserved after replace attempts"));
+            preservedAudit.finish();
+        }
+        const int creditHeadersBeforeInvalidActors =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes"));
+        const int creditAuditsBeforeInvalidActors =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM audit_logs "
+                "WHERE entity_type='CREDIT_NOTE'"));
+        const int invoiceCountBeforeUnauthenticatedCall =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM invoices"));
+        AuthorizationService missingAuthorization;
+        DocumentService unauthenticatedDocuments(missingAuthorization);
+        check(!unauthenticatedDocuments.issueInvoice(
+                  sale.value, QStringLiteral("INV-TASK34-NO-ACTOR"),
+                  QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
+                  QStringLiteral("Unauthenticated invoice"),
+                  workflowAdmin.value).success,
+              QStringLiteral("invoice service rejects missing session"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM invoices")) ==
+                  invoiceCountBeforeUnauthenticatedCall,
+              QStringLiteral("unauthenticated invoice creates no record"));
+        check(!documents.creditEntireInvoice(
+                   invoice.value, QStringLiteral("CN-TASK33-INVALID-ACTOR-0"),
+                   QStringLiteral("2026-12-27"), QStringLiteral("Invalid actor"),
+                   0).success,
+              QStringLiteral("credit service rejects nonpositive actor"));
+        check(!documents.creditEntireInvoice(
+                   invoice.value, QStringLiteral("CN-TASK33-MISMATCHED-ACTOR"),
+                   QStringLiteral("2026-12-27"), QStringLiteral("Mismatched actor"),
+                   workflowUser.value).success,
+              QStringLiteral("credit service rejects actor mismatch"));
+        check(!unauthenticatedDocuments.creditEntireInvoice(
+                   invoice.value,
+                   QStringLiteral("CN-TASK33-NO-AUTHORIZATION"),
+                   QStringLiteral("2026-12-27"),
+                   QStringLiteral("Missing authorization"),
+                   workflowAdmin.value).success,
+              QStringLiteral("credit service rejects missing authorization"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes")) ==
+                      creditHeadersBeforeInvalidActors &&
+                  scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM audit_logs "
+                      "WHERE entity_type='CREDIT_NOTE'")) ==
+                      creditAuditsBeforeInvalidActors,
+              QStringLiteral("invalid credit actors create no business or audit records"));
         const auto invoiceItems = invoices.findItemsByInvoiceId(invoice.value);
         check(invoice.success &&
                   invoiceItems.success &&
                   invoiceItems.value.size() == 1 &&
                   invoiceItems.value.front().lineTotalMinor() == 500,
               QStringLiteral("invoice item persistence"));
-        check(!documents.issueInvoice(
+        auto createInvoiceCreditFixture =
+            [&](const QString& invoiceStatus,
+                int sequence,
+                int& invoiceId,
+                int& creditNoteId) {
+                const QString suffix = QString::number(sequence);
+                const auto statusSale = trades.postSale(
+                    QStringLiteral("S-TASK33-STATUS-") + suffix,
+                    workflowCustomer.value,
+                    workflowUser.value,
+                    QStringLiteral("2026-12-26"),
+                    {{workflowProduct.value, 1, 250, 1000, 0}},
+                    QStringLiteral("Invoice eligibility check"));
+                check(statusSale.success,
+                      QStringLiteral("create invoice status fixture sale %1")
+                          .arg(invoiceStatus));
+                if (!statusSale.success) {
+                    return false;
+                }
+                const auto statusSaleRecord = sales.findById(statusSale.value);
+                const auto statusSaleItems =
+                    sales.findItemsBySaleId(statusSale.value);
+                if (!statusSaleRecord.success || !statusSaleItems.success ||
+                    statusSaleItems.value.empty()) {
+                    check(false,
+                          QStringLiteral("load invoice status fixture sale"));
+                    return false;
+                }
+                const auto statusInvoice = invoices.createInvoice(
+                    QStringLiteral("INV-TASK33-STATUS-") + suffix,
+                    statusSale.value,
+                    QStringLiteral("2026-12-26"),
+                    QStringLiteral("2027-01-26"),
+                    QStringLiteral("DRAFT"),
+                    statusSaleRecord.value.subtotalMinor(),
+                    statusSaleRecord.value.taxMinor(),
+                    statusSaleRecord.value.discountMinor(),
+                    statusSaleRecord.value.totalMinor(),
+                    QStringLiteral("Invoice eligibility check"));
+                check(statusInvoice.success,
+                      QStringLiteral("create %1 invoice").arg(invoiceStatus));
+                if (!statusInvoice.success) {
+                    return false;
+                }
+                const auto& sourceItem = statusSaleItems.value.front();
+                const auto statusInvoiceItem = invoices.addInvoiceItem(
+                    statusInvoice.value,
+                    sourceItem.id(),
+                    sourceItem.productId(),
+                    QStringLiteral("Task30.3 Workflow Product"),
+                    sourceItem.quantity(),
+                    sourceItem.unitSellingPriceMinor(),
+                    sourceItem.taxRateBasisPoints(),
+                    sourceItem.discountMinor());
+                if (!statusInvoiceItem.success) {
+                    check(false,
+                          QStringLiteral("create %1 invoice item")
+                              .arg(invoiceStatus));
+                    return false;
+                }
+                CreditNoteRepository directCredits;
+                const auto statusCredit = directCredits.createCreditNote(
+                    QStringLiteral("CN-TASK33-STATUS-") + suffix,
+                    statusInvoice.value,
+                    workflowCustomer.value,
+                    0,
+                    0,
+                    QStringLiteral("2026-12-27"),
+                    QStringLiteral("DRAFT"),
+                    statusSaleRecord.value.subtotalMinor(),
+                    statusSaleRecord.value.taxMinor(),
+                    0,
+                    statusSaleRecord.value.totalMinor(),
+                    QStringLiteral("Invoice eligibility check"),
+                    {},
+                    workflowUser.value);
+                check(statusCredit.success,
+                      QStringLiteral("create draft credit for %1 invoice")
+                          .arg(invoiceStatus));
+                if (!statusCredit.success) {
+                    return false;
+                }
+                const auto addedStatusItem = directCredits.addCreditNoteItem(
+                    statusCredit.value,
+                    statusInvoiceItem.value,
+                    sourceItem.productId(),
+                    QStringLiteral("Task30.3 Workflow Product"),
+                    sourceItem.quantity(),
+                    sourceItem.unitSellingPriceMinor(),
+                    sourceItem.taxRateBasisPoints(),
+                    sourceItem.discountMinor());
+                check(addedStatusItem.success,
+                      QStringLiteral("add item to %1 invoice credit")
+                          .arg(invoiceStatus));
+                if (!addedStatusItem.success) {
+                    return false;
+                }
+                if (invoiceStatus != QStringLiteral("DRAFT")) {
+                    QSqlQuery setInvoiceStatus(fixture.connection());
+                    if (!setInvoiceStatus.exec(
+                            QStringLiteral(
+                                "UPDATE invoices SET status='%1' WHERE id=%2;")
+                                .arg(invoiceStatus)
+                                .arg(statusInvoice.value))) {
+                        check(false,
+                              QStringLiteral("set invoice status to %1")
+                                  .arg(invoiceStatus));
+                        return false;
+                    }
+                    check(true,
+                          QStringLiteral("set invoice status to %1")
+                              .arg(invoiceStatus));
+                }
+                invoiceId = statusInvoice.value;
+                creditNoteId = statusCredit.value;
+                return true;
+            };
+        auto verifyEligibleInvoiceStatus =
+            [&](const QString& invoiceStatus, int sequence) {
+                int serviceInvoiceId = 0;
+                int unusedDraftCreditId = 0;
+                if (!createInvoiceCreditFixture(
+                        invoiceStatus,
+                        sequence * 2,
+                        serviceInvoiceId,
+                        unusedDraftCreditId)) {
+                    return;
+                }
+                const auto serviceCredit = documents.creditEntireInvoice(
+                    serviceInvoiceId,
+                    QStringLiteral("CN-TASK33-SERVICE-STATUS-") +
+                        QString::number(sequence),
+                    QStringLiteral("2026-12-27"),
+                    QStringLiteral("Eligible invoice status regression"),
+                    workflowAdmin.value);
+                check(serviceCredit.success,
+                      QStringLiteral(
+                          "DocumentService issues credit for %1 invoice")
+                          .arg(invoiceStatus));
+                if (serviceCredit.success) {
+                    const auto issued =
+                        CreditNoteRepository().findById(serviceCredit.value);
+                    const auto issuedItems =
+                        CreditNoteRepository().findItemsByCreditNoteId(
+                            serviceCredit.value);
+                    check(issued.success &&
+                              issued.value.status() ==
+                                  QStringLiteral("ISSUED") &&
+                              issued.value.invoiceId() == serviceInvoiceId &&
+                              issuedItems.success &&
+                              issuedItems.value.size() == 1 &&
+                              issuedItems.value.front().invoiceItemId() ==
+                                  invoices.findItemsByInvoiceId(
+                                      serviceInvoiceId).value.front().id(),
+                          QStringLiteral(
+                              "service credit ownership and issued status for %1")
+                              .arg(invoiceStatus));
+                }
+
+                int directInvoiceId = 0;
+                int directCreditId = 0;
+                if (!createInvoiceCreditFixture(
+                        invoiceStatus,
+                        sequence * 2 + 1,
+                        directInvoiceId,
+                        directCreditId)) {
+                    return;
+                }
+                QSqlQuery directIssue(fixture.connection());
+                const bool directSucceeded = directIssue.exec(
+                    QStringLiteral(
+                        "UPDATE credit_notes SET status='ISSUED' "
+                        "WHERE id=%1;").arg(directCreditId));
+                check(directSucceeded,
+                      QStringLiteral(
+                          "direct SQL issues credit for %1 invoice")
+                          .arg(invoiceStatus));
+                const auto directIssued =
+                    CreditNoteRepository().findById(directCreditId);
+                const auto directItems =
+                    CreditNoteRepository().findItemsByCreditNoteId(
+                        directCreditId);
+                check(directIssued.success &&
+                          directIssued.value.status() ==
+                              QStringLiteral("ISSUED") &&
+                          directIssued.value.invoiceId() == directInvoiceId &&
+                          directItems.success &&
+                          directItems.value.size() == 1 &&
+                          directItems.value.front().invoiceItemId() ==
+                              invoices.findItemsByInvoiceId(
+                                  directInvoiceId).value.front().id(),
+                      QStringLiteral(
+                          "direct SQL lifecycle and item ownership for %1")
+                          .arg(invoiceStatus));
+            };
+        auto verifyIneligibleInvoiceStatus =
+            [&](const QString& invoiceStatus, int sequence) {
+                int statusInvoiceId = 0;
+                int statusCreditId = 0;
+                if (!createInvoiceCreditFixture(
+                        invoiceStatus,
+                        sequence,
+                        statusInvoiceId,
+                        statusCreditId)) {
+                    return;
+                }
+                const int creditsBeforeService =
+                    scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes"));
+                const int auditsBeforeService =
+                    scalar(QStringLiteral(
+                        "SELECT COUNT(*) FROM audit_logs "
+                        "WHERE action='ISSUE' AND entity_type='CREDIT_NOTE'"));
+                check(!documents.creditEntireInvoice(
+                           statusInvoiceId,
+                           QStringLiteral("CN-TASK33-REJECTED-") +
+                               QString::number(sequence),
+                           QStringLiteral("2026-12-27"),
+                           QStringLiteral("Ineligible invoice status regression"),
+                           workflowAdmin.value).success,
+                      QStringLiteral(
+                          "DocumentService rejects credit for %1 invoice")
+                          .arg(invoiceStatus));
+                check(scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes")) ==
+                              creditsBeforeService &&
+                          scalar(QStringLiteral(
+                              "SELECT COUNT(*) FROM audit_logs "
+                              "WHERE action='ISSUE' "
+                              "AND entity_type='CREDIT_NOTE'")) ==
+                              auditsBeforeService,
+                      QStringLiteral(
+                          "rejected %1 service credit has no mutation or audit")
+                          .arg(invoiceStatus));
+
+                QSqlQuery directIssue(fixture.connection());
+                check(!directIssue.exec(
+                          QStringLiteral(
+                              "UPDATE credit_notes SET status='ISSUED' "
+                              "WHERE id=%1;").arg(statusCreditId)),
+                      QStringLiteral(
+                          "direct SQL rejects credit for %1 invoice")
+                          .arg(invoiceStatus));
+                const auto unchangedCredit =
+                    CreditNoteRepository().findById(statusCreditId);
+                check(unchangedCredit.success &&
+                          unchangedCredit.value.status() ==
+                              QStringLiteral("DRAFT"),
+                      QStringLiteral(
+                          "rejected direct credit remains draft (%1)")
+                          .arg(invoiceStatus));
+            };
+        verifyIneligibleInvoiceStatus(QStringLiteral("DRAFT"), 1);
+        verifyIneligibleInvoiceStatus(QStringLiteral("VOIDED"), 2);
+        verifyIneligibleInvoiceStatus(QStringLiteral("CANCELLED"), 3);
+        verifyEligibleInvoiceStatus(QStringLiteral("ISSUED"), 4);
+        verifyEligibleInvoiceStatus(QStringLiteral("PAID"), 5);
+        verifyEligibleInvoiceStatus(QStringLiteral("PARTIALLY_PAID"), 6);
+        verifyEligibleInvoiceStatus(QStringLiteral("OVERDUE"), 7);
+        check(!employeeDocuments.issueInvoice(
                   sale.value, QStringLiteral("INV-TASK30-3-DUP"),
                   QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
                   QStringLiteral("Duplicate"), workflowUser.value).success,
               QStringLiteral("duplicate invoice rejected"));
-        check(!documents.issueInvoice(
+        check(!employeeDocuments.issueInvoice(
                   999999, QStringLiteral("INV-TASK30-3-MISSING"),
                   QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
                   QStringLiteral("Missing sale"), workflowUser.value).success,
@@ -1597,7 +2396,7 @@ int main(int argc, char** argv)
         const auto fullCredit = documents.creditEntireInvoice(
             invoice.value, QStringLiteral("CN-TASK30-3-FULL"),
             QStringLiteral("2026-12-27"), QStringLiteral("Full credit"),
-            workflowUser.value);
+            workflowAdmin.value);
         check(fullCredit.success,
               QStringLiteral("full credit note creation"));
         check(fullCredit.success &&
@@ -1606,7 +2405,7 @@ int main(int argc, char** argv)
                       "'CREDIT_NOTE' AND action='ISSUE' AND entity_id=") +
                       QString::number(fullCredit.value)) == 1,
               QStringLiteral("full credit appends exactly one issue audit"));
-        CreditNoteRepository credits;
+        CreditNoteRepository credits(creditAuthorization);
         const auto fullCreditRecord = credits.findById(fullCredit.value);
         check(fullCredit.success &&
                   fullCreditRecord.success &&
@@ -1621,17 +2420,106 @@ int main(int argc, char** argv)
                   fullCreditItems.value.size() == 1 &&
                   fullCreditItems.value.front().quantity() == 2,
               QStringLiteral("credit note item persistence"));
+        QSqlQuery replaceIssuedHeader(fixture.connection());
+        check(!replaceIssuedHeader.exec(
+                  QStringLiteral(
+                      "INSERT OR REPLACE INTO credit_notes("
+                      "id,credit_note_number,invoice_id,issue_date,status,"
+                      "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                      "reason,created_by) "
+                      "SELECT id,credit_note_number,invoice_id,issue_date,"
+                      "status,subtotal_minor,tax_minor,discount_minor,"
+                      "amount_minor,reason,created_by FROM credit_notes "
+                      "WHERE id=") +
+                  QString::number(fullCredit.value)),
+              QStringLiteral(
+                  "credit header REPLACE cannot displace issued note"));
+        check(!employeeDocuments.voidCreditNote(
+                   fullCredit.value, workflowUser.value).success &&
+                  credits.findById(fullCredit.value).success &&
+                  credits.findById(fullCredit.value).value.status() ==
+                      QStringLiteral("ISSUED"),
+              QStringLiteral("employee cannot void an issued credit"));
+        QSqlQuery ineligibleInvoiceStatus(fixture.connection());
+        check(!ineligibleInvoiceStatus.exec(
+                  QStringLiteral(
+                      "UPDATE invoices SET status='CANCELLED' WHERE id=%1;")
+                      .arg(invoice.value)) &&
+                  invoices.findById(invoice.value).success &&
+                  invoices.findById(invoice.value).value.status() ==
+                      QStringLiteral("ISSUED"),
+              QStringLiteral(
+                  "invoice cannot become ineligible while credit remains issued"));
         check(!documents.creditEntireInvoice(
                   invoice.value, QStringLiteral("CN-TASK30-3-EXCESS"),
                   QStringLiteral("2026-12-27"), QStringLiteral("Excess"),
-                  workflowUser.value).success,
+                  workflowAdmin.value).success,
               QStringLiteral("excess credit rejected"));
-        check(documents.voidCreditNote(fullCredit.value, workflowUser.value).success,
+        check(documents.voidCreditNote(fullCredit.value, workflowAdmin.value).success,
               QStringLiteral("credit note void workflow"));
         const auto voidedCredit = credits.findById(fullCredit.value);
         check(voidedCredit.success &&
                   voidedCredit.value.status() == QStringLiteral("VOIDED"),
               QStringLiteral("credit void persistence"));
+        QSqlQuery replaceVoidedHeader(fixture.connection());
+        check(!replaceVoidedHeader.exec(
+                  QStringLiteral(
+                      "INSERT OR REPLACE INTO credit_notes("
+                      "id,credit_note_number,invoice_id,issue_date,status,"
+                      "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                      "reason,created_by) "
+                      "SELECT id,credit_note_number,invoice_id,issue_date,"
+                      "status,subtotal_minor,tax_minor,discount_minor,"
+                      "amount_minor,reason,created_by FROM credit_notes "
+                      "WHERE id=") +
+                  QString::number(fullCredit.value)),
+              QStringLiteral(
+                  "credit header REPLACE cannot displace voided note"));
+        const int voidAuditsAfterSuccess =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM audit_logs "
+                "WHERE action='VOID' AND entity_type='CREDIT_NOTE'"));
+        check(!documents.voidCreditNote(
+                   fullCredit.value, workflowAdmin.value).success &&
+                  scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM audit_logs "
+                      "WHERE action='VOID' AND entity_type='CREDIT_NOTE'")) ==
+                      voidAuditsAfterSuccess,
+              QStringLiteral("repeated credit void creates no second audit"));
+        QSqlQuery rejectIssueAudit(fixture.connection());
+        check(rejectIssueAudit.exec(QStringLiteral(
+                  "CREATE TRIGGER task336_reject_credit_issue_audit "
+                  "BEFORE INSERT ON audit_logs "
+                  "WHEN NEW.action='ISSUE' "
+                  "AND NEW.entity_type='CREDIT_NOTE' "
+                  "BEGIN SELECT RAISE(ABORT,'injected issue audit failure'); END;")),
+              QStringLiteral("install issue audit failure injection"));
+        const int headersBeforeAuditFailure =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes"));
+        const int itemsBeforeAuditFailure =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM credit_note_items"));
+        const int issueAuditsBeforeAuditFailure =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM audit_logs "
+                "WHERE action='ISSUE' AND entity_type='CREDIT_NOTE'"));
+        check(!documents.creditEntireInvoice(
+                   invoice.value, QStringLiteral("CN-TASK33-ISSUE-AUDIT-FAIL"),
+                   QStringLiteral("2026-12-27"), QStringLiteral("Audit rollback"),
+                   workflowAdmin.value).success,
+              QStringLiteral("credit issuance audit failure is reported"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes")) ==
+                      headersBeforeAuditFailure &&
+                  scalar(QStringLiteral("SELECT COUNT(*) FROM credit_note_items")) ==
+                      itemsBeforeAuditFailure &&
+                  scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM audit_logs "
+                      "WHERE action='ISSUE' AND entity_type='CREDIT_NOTE'")) ==
+                      issueAuditsBeforeAuditFailure,
+              QStringLiteral("failed issuance audit rolls back all credit data"));
+        QSqlQuery removeIssueAuditFailure(fixture.connection());
+        check(removeIssueAuditFailure.exec(QStringLiteral(
+                  "DROP TRIGGER task336_reject_credit_issue_audit;")),
+              QStringLiteral("remove issue audit failure injection"));
 
         const auto saleForPartial = trades.postSale(
             QStringLiteral("S-TASK30-3-PARTIAL"),
@@ -1641,7 +2529,7 @@ int main(int argc, char** argv)
             QStringLiteral("Partial credit sale"));
         check(saleForPartial.success,
               QStringLiteral("partial-credit prerequisite sale"));
-        const auto partialInvoice = documents.issueInvoice(
+        const auto partialInvoice = employeeDocuments.issueInvoice(
             saleForPartial.value, QStringLiteral("INV-TASK30-3-PARTIAL"),
             QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
             QStringLiteral("Partial credit invoice"), workflowUser.value);
@@ -1653,10 +2541,31 @@ int main(int argc, char** argv)
                   partialItems.success &&
                   !partialItems.value.empty(),
               QStringLiteral("partial-credit invoice item"));
+        const int partialHeadersBeforeEmployeeAttempt =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes"));
+        const int partialAuditsBeforeEmployeeAttempt =
+            scalar(QStringLiteral(
+                "SELECT COUNT(*) FROM audit_logs "
+                "WHERE action='ISSUE' AND entity_type='CREDIT_NOTE'"));
+        check(!employeeDocuments.creditItems(
+                   partialInvoice.value,
+                   QStringLiteral("CN-TASK33-EMPLOYEE-PARTIAL"),
+                   QStringLiteral("2026-12-27"),
+                   QStringLiteral("Employee partial credit"),
+                   workflowUser.value,
+                   {{partialItems.value.front().id(), 1}}).success,
+              QStringLiteral("employee cannot issue partial credit"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes")) ==
+                      partialHeadersBeforeEmployeeAttempt &&
+                  scalar(QStringLiteral(
+                      "SELECT COUNT(*) FROM audit_logs "
+                      "WHERE action='ISSUE' AND entity_type='CREDIT_NOTE'")) ==
+                      partialAuditsBeforeEmployeeAttempt,
+              QStringLiteral("employee partial-credit denial has no mutations or audit"));
         const auto partialCredit = documents.creditItems(
             partialInvoice.value, QStringLiteral("CN-TASK30-3-PARTIAL"),
             QStringLiteral("2026-12-27"), QStringLiteral("Partial credit"),
-            workflowUser.value,
+            workflowAdmin.value,
             {{partialItems.value.front().id(), 1}});
         check(partialCredit.success,
               QStringLiteral("partial credit workflow"));
@@ -1672,7 +2581,7 @@ int main(int argc, char** argv)
             QStringLiteral("CN-TASK30-3-PARTIAL-2"),
             QStringLiteral("2026-12-27"),
             QStringLiteral("Second partial credit"),
-            workflowUser.value,
+            workflowAdmin.value,
             {{partialItems.value.front().id(), 1}});
         check(secondPartialCredit.success,
               QStringLiteral("exact cumulative partial credit limit"));
@@ -1683,7 +2592,7 @@ int main(int argc, char** argv)
                   QStringLiteral("CN-TASK30-3-PARTIAL-EXCESS"),
                   QStringLiteral("2026-12-27"),
                   QStringLiteral("Excess partial credit"),
-                  workflowUser.value,
+                  workflowAdmin.value,
                   {{partialItems.value.front().id(), 1}}).success,
               QStringLiteral("cumulative partial credit excess rejected"));
         check(scalar(QStringLiteral("SELECT COUNT(*) FROM credit_notes")) ==
@@ -1703,15 +2612,15 @@ int main(int argc, char** argv)
         check(!thirdCreditAttempt.success,
               QStringLiteral("direct credit item cumulative quantity trigger rejected"));
 
-        check(documents.voidCreditNote(partialCredit.value, workflowUser.value).success &&
-                  documents.voidCreditNote(secondPartialCredit.value, workflowUser.value).success,
+        check(documents.voidCreditNote(partialCredit.value, workflowAdmin.value).success &&
+                  documents.voidCreditNote(secondPartialCredit.value, workflowAdmin.value).success,
               QStringLiteral("voided partial credits release quantity"));
         const auto afterVoidCredit = documents.creditItems(
             partialInvoice.value,
             QStringLiteral("CN-TASK30-3-AFTER-VOID"),
             QStringLiteral("2026-12-28"),
             QStringLiteral("Credit after void"),
-            workflowUser.value,
+            workflowAdmin.value,
             {{partialItems.value.front().id(), 2}});
         check(afterVoidCredit.success,
               QStringLiteral("voided credits release cumulative quantity"));
@@ -1803,6 +2712,81 @@ int main(int argc, char** argv)
             workflowUser.value);
         check(draftCredit.success,
               QStringLiteral("repository creates a draft credit note"));
+        if (draftCredit.success) {
+            CreditNoteRepository unauthenticatedCreditRepository;
+            check(!unauthenticatedCreditRepository.issueCreditNote(
+                      draftCredit.value).success &&
+                      !unauthenticatedCreditRepository.updateCreditNote(
+                          draftCredit.value, {}, 0, 0, 0, 0, {},
+                          QStringLiteral("VOIDED"), 0, 0, 0, 0, {}, {}).success &&
+                      !unauthenticatedCreditRepository.deleteCreditNote(
+                          draftCredit.value).success,
+                  QStringLiteral(
+                      "credit repository lifecycle mutations require administrator session"));
+            check(credits.findById(draftCredit.value).success &&
+                      credits.findById(draftCredit.value).value.status() ==
+                          QStringLiteral("DRAFT"),
+                  QStringLiteral(
+                      "unauthorized repository lifecycle calls preserve draft"));
+            const QString itemInsert =
+                QStringLiteral(
+                    "INSERT INTO credit_note_items("
+                    "credit_note_id,invoice_item_id,product_description,"
+                    "quantity,unit_selling_price_minor,tax_rate_basis_points,"
+                    "discount_minor,line_total_minor) VALUES(") +
+                QString::number(draftCredit.value) +
+                QStringLiteral(",") +
+                QString::number(invoiceItems.value.front().id()) +
+                QStringLiteral(",'Invalid quantity',") +
+                QStringLiteral("%1,0,0,0,0);");
+            const QStringList invalidQuantities{
+                QStringLiteral("0.5"),
+                QStringLiteral("'1'"),
+                QStringLiteral("0"),
+                QStringLiteral("-1"),
+                QStringLiteral("2147483648")
+            };
+            for (const QString& quantity : invalidQuantities) {
+                QSqlQuery invalidQuantity(fixture.connection());
+                check(!invalidQuantity.exec(
+                          itemInsert.arg(quantity)),
+                      QStringLiteral(
+                          "direct SQL rejects invalid quantity %1").arg(quantity));
+            }
+
+            QSqlQuery replaceHeader(fixture.connection());
+            check(!replaceHeader.exec(
+                      QStringLiteral(
+                          "INSERT OR REPLACE INTO credit_notes("
+                          "id,credit_note_number,invoice_id,issue_date,status,"
+                          "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                          "reason,created_by) "
+                          "SELECT id,credit_note_number,invoice_id,issue_date,"
+                          "status,subtotal_minor,tax_minor,discount_minor,"
+                          "amount_minor,reason,created_by FROM credit_notes "
+                          "WHERE id=") +
+                      QString::number(draftCredit.value)),
+                  QStringLiteral("credit header REPLACE cannot displace draft"));
+            QSqlQuery upsertHeader(fixture.connection());
+            check(!upsertHeader.exec(
+                      QStringLiteral(
+                          "INSERT INTO credit_notes("
+                          "id,credit_note_number,invoice_id,issue_date,status,"
+                          "subtotal_minor,tax_minor,discount_minor,amount_minor,"
+                          "reason,created_by) "
+                          "SELECT id,credit_note_number,invoice_id,issue_date,"
+                          "status,subtotal_minor,tax_minor,discount_minor,"
+                          "amount_minor,reason,created_by FROM credit_notes "
+                          "WHERE id=") +
+                      QString::number(draftCredit.value) +
+                      QStringLiteral(
+                          " ON CONFLICT(id) DO UPDATE SET status='VOIDED';")),
+                  QStringLiteral("credit header UPSERT cannot bypass lifecycle"));
+            check(credits.findById(draftCredit.value).success &&
+                      credits.findById(draftCredit.value).value.status() ==
+                          QStringLiteral("DRAFT"),
+                  QStringLiteral("rejected header replacement preserves draft"));
+        }
         check(draftCredit.success &&
                   !credits.issueCreditNote(draftCredit.value).success,
               QStringLiteral("empty draft cannot be issued"));
@@ -1882,6 +2866,16 @@ int main(int argc, char** argv)
                 originalItem.taxRateBasisPoints(), 0);
             check(addedDraftItem.success,
                   QStringLiteral("repository accepts valid same-invoice draft item"));
+            if (addedDraftItem.success) {
+                QSqlQuery invalidQuantityUpdate(fixture.connection());
+                check(!invalidQuantityUpdate.exec(
+                          QStringLiteral(
+                              "UPDATE credit_note_items SET quantity=0.5 "
+                              "WHERE id=") +
+                          QString::number(addedDraftItem.value)),
+                      QStringLiteral(
+                          "credit item UPDATE cannot store fractional quantity"));
+            }
 
             const auto replacementDraft = credits.createCreditNote(
                 QStringLiteral("CN-TASK33-REPLACE"),
@@ -2092,8 +3086,39 @@ int main(int argc, char** argv)
                       QStringLiteral("replacement-test draft issues normally"));
             }
 
+            QSqlQuery rejectVoidAudit(fixture.connection());
+            check(rejectVoidAudit.exec(QStringLiteral(
+                      "CREATE TRIGGER task336_reject_credit_void_audit "
+                      "BEFORE INSERT ON audit_logs "
+                      "WHEN NEW.action='VOID' "
+                      "AND NEW.entity_type='CREDIT_NOTE' "
+                      "BEGIN SELECT RAISE(ABORT,'injected void audit failure'); END;")),
+                  QStringLiteral("install void audit failure injection"));
+            const int voidAuditsBeforeFailure =
+                scalar(QStringLiteral(
+                    "SELECT COUNT(*) FROM audit_logs "
+                    "WHERE action='VOID' AND entity_type='CREDIT_NOTE'"));
+            check(!documents.voidCreditNote(
+                       draftCredit.value, workflowAdmin.value).success,
+                  QStringLiteral("credit void audit failure is reported"));
+            const auto afterFailedVoidAudit =
+                credits.findById(draftCredit.value);
+            check(afterFailedVoidAudit.success &&
+                      afterFailedVoidAudit.value.status() ==
+                          QStringLiteral("ISSUED") &&
+                      scalar(QStringLiteral(
+                          "SELECT COUNT(*) FROM audit_logs "
+                          "WHERE action='VOID' AND entity_type='CREDIT_NOTE'")) ==
+                          voidAuditsBeforeFailure,
+                  QStringLiteral(
+                      "failed void audit rolls back status and audit records"));
+            QSqlQuery removeVoidAuditFailure(fixture.connection());
+            check(removeVoidAuditFailure.exec(QStringLiteral(
+                      "DROP TRIGGER task336_reject_credit_void_audit;")),
+                  QStringLiteral("remove void audit failure injection"));
+
             check(documents.voidCreditNote(
-                      draftCredit.value, workflowUser.value).success,
+                      draftCredit.value, workflowAdmin.value).success,
                   QStringLiteral("issued lifecycle note can be voided"));
             check(!credits.issueCreditNote(draftCredit.value).success,
                   QStringLiteral("voided credit note cannot be reissued"));
@@ -2137,7 +3162,7 @@ int main(int argc, char** argv)
         check(concurrentSale.success,
               QStringLiteral("concurrency test sale"));
         if (concurrentSale.success) {
-            const auto concurrentInvoice = documents.issueInvoice(
+            const auto concurrentInvoice = employeeDocuments.issueInvoice(
                 concurrentSale.value,
                 QStringLiteral("INV-TASK33-CONCURRENT"),
                 QStringLiteral("2026-12-28"),
@@ -2159,7 +3184,7 @@ int main(int argc, char** argv)
                         concurrentInvoice.value,
                         concurrentItems.value.front().id(),
                         workflowCustomer.value,
-                        workflowUser.value,
+                        workflowAdmin.value,
                         workflowProduct.value,
                         concurrentItems.value.front().productDescription(),
                         concurrentItems.value.front().unitSellingPriceMinor());
@@ -2167,7 +3192,7 @@ int main(int argc, char** argv)
             }
         }
 
-        const auto salePayment = documents.recordPayment(
+        const auto salePayment = employeeDocuments.recordPayment(
             sale.value, 0, QStringLiteral("PAY-TASK30-3-SALE"),
             550, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
             QStringLiteral("Sale payment"), workflowUser.value);
@@ -2181,30 +3206,30 @@ int main(int argc, char** argv)
                   salePaymentRecord.value.purchaseId() == 0 &&
                   salePaymentRecord.value.amountMinor() == 550,
               QStringLiteral("sale payment persistence"));
-        check(!documents.recordPayment(
+        check(!employeeDocuments.recordPayment(
                   999999, 0, QStringLiteral("PAY-TASK30-3-MISSING-SALE"),
                   100, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
                   QStringLiteral("Missing sale"), workflowUser.value).success,
               QStringLiteral("payment missing sale rejected"));
-        check(!documents.recordPayment(
+        check(!employeeDocuments.recordPayment(
                   0, 0, QStringLiteral("PAY-TASK30-3-NO-PARENT"),
                   100, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
                   QStringLiteral("No parent"), workflowUser.value).success,
               QStringLiteral("payment without parent rejected"));
-        check(!documents.recordPayment(
+        check(!employeeDocuments.recordPayment(
                   sale.value, 0, QStringLiteral("PAY-TASK30-3-ZERO"),
                   0, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
                   QStringLiteral("Zero"), workflowUser.value).success,
               QStringLiteral("zero payment rejected"));
-        check(!documents.recordPayment(
+        check(!employeeDocuments.recordPayment(
                   sale.value, 0, QStringLiteral("PAY-TASK30-3-OVER"),
                   551, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
                   QStringLiteral("Overpayment"), workflowUser.value).success,
               QStringLiteral("sale overpayment rejected"));
 
-        const auto purchase = trades.receivePurchase(
+        const auto purchase = adminTrades.receivePurchase(
             QStringLiteral("P-TASK30-3"),
-            workflowSupplier.value, workflowUser.value,
+            workflowSupplier.value, workflowAdmin.value,
             QStringLiteral("2026-12-26"),
             {{workflowProduct.value, 4, 100, 0, 0}},
             QStringLiteral("Task30.3 purchase"));
@@ -2213,9 +3238,25 @@ int main(int argc, char** argv)
         const auto purchasePayment = documents.recordPayment(
             0, purchase.value, QStringLiteral("PAY-TASK30-3-PURCHASE"),
             400, QStringLiteral("BANK_TRANSFER"), QStringLiteral("2026-12-26"),
-            QStringLiteral("Purchase payment"), workflowUser.value);
+            QStringLiteral("Purchase payment"), workflowAdmin.value);
         check(purchasePayment.success,
               QStringLiteral("purchase payment creation"));
+        const int refundsBeforeUnauthorizedAttempt =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM refunds"));
+        check(!employeeDocuments.recordPayment(
+                  0, purchase.value, QStringLiteral("PAY-TASK34-EMPLOYEE"),
+                  100, QStringLiteral("CASH"), QStringLiteral("2026-12-26"),
+                  QStringLiteral("Employee purchase payment"),
+                  workflowUser.value).success,
+              QStringLiteral("employee cannot record purchase payment"));
+        check(!employeeDocuments.recordRefund(
+                  salePayment.value, QStringLiteral("REF-TASK34-EMPLOYEE"),
+                  50, QStringLiteral("CASH"), QStringLiteral("Employee refund"),
+                  QStringLiteral("2026-12-27"), workflowUser.value).success,
+              QStringLiteral("employee cannot record refund"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM refunds")) ==
+                  refundsBeforeUnauthorizedAttempt,
+              QStringLiteral("unauthorized refund creates no record"));
         const auto purchasePaymentRecord = payments.findById(purchasePayment.value);
         check(purchasePayment.success &&
                   purchasePaymentRecord.success &&
@@ -2226,7 +3267,7 @@ int main(int argc, char** argv)
         const auto refund = documents.recordRefund(
             salePayment.value, QStringLiteral("REF-TASK30-3-1"),
             100, QStringLiteral("CASH"), QStringLiteral("Workflow refund"),
-            QStringLiteral("2026-12-27"), workflowUser.value);
+            QStringLiteral("2026-12-27"), workflowAdmin.value);
         check(refund.success,
               QStringLiteral("refund creation"));
         RefundRepository refunds;
@@ -2239,18 +3280,18 @@ int main(int argc, char** argv)
         check(!documents.recordRefund(
                   salePayment.value, QStringLiteral("REF-TASK30-3-EXCESS"),
                   451, QStringLiteral("CASH"), QStringLiteral("Excess refund"),
-                  QStringLiteral("2026-12-27"), workflowUser.value).success,
+                  QStringLiteral("2026-12-27"), workflowAdmin.value).success,
               QStringLiteral("refund exceeding payment balance rejected"));
         check(!documents.recordRefund(
                   999999, QStringLiteral("REF-TASK30-3-MISSING"),
                   100, QStringLiteral("CASH"), QStringLiteral("Missing payment"),
-                  QStringLiteral("2026-12-27"), workflowUser.value).success,
+                  QStringLiteral("2026-12-27"), workflowAdmin.value).success,
               QStringLiteral("refund missing payment rejected"));
         check(refunds.findByPaymentId(salePayment.value).success &&
                   refunds.findByPaymentId(salePayment.value).value.size() == 1,
               QStringLiteral("refund lookup by payment"));
 
-        ReturnService returns;
+        ReturnService returns(employeeAuthorization);
         const auto saleItemsForReturn = sales.findItemsBySaleId(sale.value);
         const auto salesReturn = returns.complete(
             false, sale.value, workflowUser.value,
@@ -2278,8 +3319,27 @@ int main(int argc, char** argv)
         PurchaseRepository workflowPurchases;
         const auto purchaseItems =
             workflowPurchases.findItemsByPurchaseId(purchase.value);
-        const auto purchaseReturn = returns.complete(
-            true, purchase.value, workflowUser.value,
+        const bool purchaseItemsReady =
+            purchaseItems.success && !purchaseItems.value.empty();
+        check(purchaseItemsReady,
+              QStringLiteral("workflow purchase item retrieval"));
+        RepositoryResult<int> purchaseReturn;
+        if (purchaseItemsReady) {
+        const int purchaseReturnsBeforeUnauthorizedAttempt =
+            scalar(QStringLiteral("SELECT COUNT(*) FROM purchase_returns"));
+        check(!returns.complete(
+                  true, purchase.value, workflowUser.value,
+                  QStringLiteral("PR-TASK34-EMPLOYEE"),
+                  QStringLiteral("2026-12-27"),
+                  QStringLiteral("Employee purchase return"),
+                  {{purchaseItems.value.front().id(), 1}}).success,
+              QStringLiteral("employee cannot complete purchase return"));
+        check(scalar(QStringLiteral("SELECT COUNT(*) FROM purchase_returns")) ==
+                  purchaseReturnsBeforeUnauthorizedAttempt,
+              QStringLiteral("unauthorized purchase return creates no record"));
+        ReturnService adminReturns(creditAuthorization);
+        purchaseReturn = adminReturns.complete(
+            true, purchase.value, workflowAdmin.value,
             QStringLiteral("PR-TASK30-3"), QStringLiteral("2026-12-27"),
             QStringLiteral("Workflow purchase return"),
             {{purchaseItems.value.front().id(), 1}});
@@ -2293,13 +3353,14 @@ int main(int argc, char** argv)
                   purchaseReturnItems.value.size() == 1 &&
                   purchaseReturnItems.value.front().quantity() == 1,
               QStringLiteral("purchase return item persistence"));
-        check(!returns.complete(
-                  true, purchase.value, workflowUser.value,
+        check(!adminReturns.complete(
+                  true, purchase.value, workflowAdmin.value,
                   QStringLiteral("PR-TASK30-3-EXCESS"),
                   QStringLiteral("2026-12-27"),
                   QStringLiteral("Excess purchase return"),
                   {{purchaseItems.value.front().id(), 5}}).success,
               QStringLiteral("purchase return excess quantity rejected"));
+        }
 
         QSqlQuery auditFailure(fixture.connection());
         check(auditFailure.exec(QStringLiteral(
@@ -2320,7 +3381,7 @@ int main(int argc, char** argv)
             scalar(QStringLiteral(
                 "SELECT COUNT(*) FROM invoices "
                 "WHERE invoice_number LIKE 'INV-TASK30-3-AUDIT-%';"));
-        const auto failedAuditInvoice = documents.issueInvoice(
+        const auto failedAuditInvoice = employeeDocuments.issueInvoice(
             auditSale.value, QStringLiteral("INV-TASK30-3-AUDIT-FAIL"),
             QStringLiteral("2026-12-26"), QStringLiteral("2027-01-26"),
             QStringLiteral("Audit failure invoice"), workflowUser.value);
@@ -3208,8 +4269,8 @@ int main(int argc, char** argv)
               QStringLiteral("audit unauthenticated recording denied"));
 
         std::vector<Migration> registered = integrationMigrations();
-        check(registered.size() == 15,
-              QStringLiteral("migration registration count 15"));
+        check(registered.size() == 18,
+              QStringLiteral("migration registration count 18"));
         std::vector<int> migrationVersions;
         for (const Migration& migration : registered) {
             migrationVersions.push_back(migration.version);
@@ -3222,7 +4283,7 @@ int main(int argc, char** argv)
             }
         }
         check(migrationVersionsValid,
-              QStringLiteral("migration versions ordered 1 through 15"));
+              QStringLiteral("migration versions ordered 1 through 18"));
         check(fixture.migrations().isMigrationApplied(12),
               QStringLiteral("migration 12 recorded"));
         check(fixture.migrations().isMigrationApplied(13),
@@ -3231,8 +4292,10 @@ int main(int argc, char** argv)
               QStringLiteral("migration 14 recorded"));
         check(fixture.migrations().isMigrationApplied(15),
               QStringLiteral("migration 15 recorded"));
-        check(fixture.migrations().currentVersion() == 15,
-              QStringLiteral("migration current version 15"));
+        check(fixture.migrations().isMigrationApplied(16),
+              QStringLiteral("migration 16 recorded"));
+        check(fixture.migrations().currentVersion() == 18,
+              QStringLiteral("migration current version 18"));
 
         const int roleCountBeforeReplay =
             scalar(QStringLiteral("SELECT COUNT(*) FROM roles"));
@@ -3252,7 +4315,7 @@ int main(int argc, char** argv)
               QStringLiteral("post-workflow migration replay succeeds"));
         check(scalar(QStringLiteral("SELECT COUNT(*) FROM schema_migrations")) ==
                   migrationCountBeforeReplay &&
-                  migrationCountBeforeReplay == 15,
+                  migrationCountBeforeReplay == 18,
               QStringLiteral("post-workflow replay has no duplicate migrations"));
         check(scalar(QStringLiteral("SELECT COUNT(*) FROM roles")) ==
                   roleCountBeforeReplay,
@@ -3302,8 +4365,8 @@ int main(int argc, char** argv)
               QStringLiteral("failed migration not recorded"));
         check(fixture.migrations().applyMigrations(registered),
               QStringLiteral("valid migration recovery succeeds"));
-        check(fixture.migrations().currentVersion() == 15,
-              QStringLiteral("recovery leaves migration version 15"));
+        check(fixture.migrations().currentVersion() == 18,
+              QStringLiteral("recovery leaves migration version 18"));
 
         QSqlQuery invalidUserInsert(fixture.connection());
         check(!invalidUserInsert.exec(QStringLiteral(

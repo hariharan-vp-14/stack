@@ -2,12 +2,63 @@
 
 #include "smartstock/repositories/RoleRepository.h"
 #include "smartstock/repositories/UserRepository.h"
+#include "smartstock/repositories/AuditRepository.h"
 #include "smartstock/services/AuthenticationService.h"
 #include "smartstock/services/AuthorizationService.h"
 
+#include <QSqlDatabase>
+#include <QSqlError>
 #include <utility>
 
 namespace smartstock {
+namespace {
+
+template<typename T, typename Work, typename EntityId>
+RepositoryResult<T> auditedAccountMutation(
+    const QString& connectionName,
+    int actorId,
+    const QString& action,
+    Work work,
+    EntityId entityId)
+{
+    using Result = RepositoryResult<T>;
+    QSqlDatabase database = QSqlDatabase::database(connectionName, false);
+    if (!database.isOpen() || !database.transaction()) {
+        return Result::failureResult(
+            QStringLiteral("Cannot start account transaction."));
+    }
+
+    auto rollback = [&database](const QString& error) {
+        if (!database.rollback()) {
+            return error + QStringLiteral(" Rollback failed: %1")
+                .arg(database.lastError().text());
+        }
+        return error;
+    };
+
+    Result result = work();
+    if (!result.success) {
+        return Result::failureResult(rollback(result.error));
+    }
+
+    const auto audit = AuditRepository(connectionName).append(
+        actorId,
+        action,
+        QStringLiteral("USER"),
+        entityId(result));
+    if (!audit.success) {
+        return Result::failureResult(rollback(audit.error));
+    }
+
+    if (!database.commit()) {
+        return Result::failureResult(rollback(
+            QStringLiteral("Cannot commit account transaction: %1")
+                .arg(database.lastError().text())));
+    }
+    return result;
+}
+
+}
 
 AccountService::AccountService(
     AuthorizationService& authorization,
@@ -41,6 +92,10 @@ RepositoryResult<int> AccountService::createEmployee(
         return RepositoryResult<int>::failureResult(
             authorization.error);
     }
+    const auto actor = m_authorization.currentActor();
+    if (!actor.success) {
+        return RepositoryResult<int>::failureResult(actor.error);
+    }
 
     const auto role =
         RoleRepository(m_connectionName).findByName(
@@ -49,13 +104,15 @@ RepositoryResult<int> AccountService::createEmployee(
         return RepositoryResult<int>::failureResult(role.error);
     }
 
-    return AuthenticationService(
-        m_connectionName).createUser(
-            fullName,
-            email,
-            password,
-            role.value.id(),
-            isActive);
+    return auditedAccountMutation<int>(
+        m_connectionName,
+        actor.value.id(),
+        QStringLiteral("CREATE"),
+        [&] {
+            return AuthenticationService(m_connectionName).createUser(
+                fullName, email, password, role.value.id(), isActive);
+        },
+        [](const RepositoryResult<int>& result) { return result.value; });
 }
 
 RepositoryResult<int> AccountService::createAdministrator(
@@ -70,6 +127,10 @@ RepositoryResult<int> AccountService::createAdministrator(
         return RepositoryResult<int>::failureResult(
             authorization.error);
     }
+    const auto actor = m_authorization.currentActor();
+    if (!actor.success) {
+        return RepositoryResult<int>::failureResult(actor.error);
+    }
 
     const auto role =
         RoleRepository(m_connectionName).findByName(
@@ -78,13 +139,15 @@ RepositoryResult<int> AccountService::createAdministrator(
         return RepositoryResult<int>::failureResult(role.error);
     }
 
-    return AuthenticationService(
-        m_connectionName).createUser(
-            fullName,
-            email,
-            password,
-            role.value.id(),
-            isActive);
+    return auditedAccountMutation<int>(
+        m_connectionName,
+        actor.value.id(),
+        QStringLiteral("CREATE"),
+        [&] {
+            return AuthenticationService(m_connectionName).createUser(
+                fullName, email, password, role.value.id(), isActive);
+        },
+        [](const RepositoryResult<int>& result) { return result.value; });
 }
 
 RepositoryResult<void> AccountService::updateAccount(
@@ -131,12 +194,15 @@ RepositoryResult<void> AccountService::updateAccount(
             QStringLiteral("Unsupported role."));
     }
 
-    return UserRepository(m_connectionName).updateUser(
-        userId,
-        fullName,
-        email,
-        roleId,
-        isActive);
+    return auditedAccountMutation<void>(
+        m_connectionName,
+        actor.value.id(),
+        QStringLiteral("UPDATE"),
+        [&] {
+            return UserRepository(m_connectionName).updateUser(
+                userId, fullName, email, roleId, isActive);
+        },
+        [userId](const RepositoryResult<void>&) { return userId; });
 }
 
 RepositoryResult<void> AccountService::resetPassword(
@@ -149,10 +215,19 @@ RepositoryResult<void> AccountService::resetPassword(
         return RepositoryResult<void>::failureResult(
             authorization.error);
     }
-    return AuthenticationService(
-        m_connectionName).resetPassword(
-            userId,
-            password);
+    const auto actor = m_authorization.currentActor();
+    if (!actor.success) {
+        return RepositoryResult<void>::failureResult(actor.error);
+    }
+    return auditedAccountMutation<void>(
+        m_connectionName,
+        actor.value.id(),
+        QStringLiteral("RESET_PASSWORD"),
+        [&] {
+            return AuthenticationService(m_connectionName).resetPassword(
+                userId, password);
+        },
+        [userId](const RepositoryResult<void>&) { return userId; });
 }
 
 RepositoryResult<User> AccountService::findById(int userId) const

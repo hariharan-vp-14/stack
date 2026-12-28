@@ -721,7 +721,7 @@ RepositoryResult<bool> PurchaseRepository::userExists(int id) const
     }
     QSqlQuery query(database);
     query.prepare(QStringLiteral(
-        "SELECT 1 FROM users WHERE id=:id LIMIT 1;"));
+        "SELECT 1 FROM users WHERE id=:id AND is_active=1 LIMIT 1;"));
     query.bindValue(QStringLiteral(":id"), id);
     if (!query.exec()) return RepositoryResult<bool>::failureResult(
         QStringLiteral("Failed to validate user: %1").arg(query.lastError().text()));

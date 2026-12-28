@@ -16,9 +16,21 @@ RepositoryResult<void> AuditRepository::append(int user,const QString& action,
     using R=RepositoryResult<void>;
     QSqlDatabase db=QSqlDatabase::database(m_connectionName,false);
     if (!db.isOpen()) return R::failureResult(QStringLiteral("Database is not open."));
+    if (user <= 0) {
+        return R::failureResult(QStringLiteral("A valid audit actor is required."));
+    }
+    QSqlQuery actorQuery(db);
+    actorQuery.prepare(QStringLiteral(
+        "SELECT 1 FROM users WHERE id=:id AND is_active=1 LIMIT 1"));
+    actorQuery.bindValue(QStringLiteral(":id"), user);
+    const bool activeActor = actorQuery.exec() && actorQuery.next();
+    actorQuery.finish();
+    if (!activeActor) {
+        return R::failureResult(QStringLiteral("The audit actor is not an active user."));
+    }
     QSqlQuery q(db);
     q.prepare(QStringLiteral("INSERT INTO audit_logs(user_id,action,entity_type,entity_id,details) VALUES(:user,:action,:entity,:id,:details)"));
-    q.bindValue(QStringLiteral(":user"),user>0?QVariant(user):QVariant());
+    q.bindValue(QStringLiteral(":user"),user);
     q.bindValue(QStringLiteral(":action"),action);
     q.bindValue(QStringLiteral(":entity"),entity);
     q.bindValue(QStringLiteral(":id"),id>0?QVariant(id):QVariant());

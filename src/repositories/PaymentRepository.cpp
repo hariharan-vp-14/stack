@@ -98,7 +98,7 @@ RepositoryResult<int> PaymentRepository::createPayment(
 
     QSqlQuery user(database);
     user.prepare(QStringLiteral(
-        "SELECT 1 FROM users WHERE id=:id LIMIT 1;"));
+        "SELECT 1 FROM users WHERE id=:id AND is_active=1 LIMIT 1;"));
     user.bindValue(QStringLiteral(":id"), createdBy);
     if (!user.exec()) {
         return RepositoryResult<int>::failureResult(

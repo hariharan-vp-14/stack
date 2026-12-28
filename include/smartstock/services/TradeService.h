@@ -3,6 +3,8 @@
 #include <QList>
 
 namespace smartstock {
+class AuthorizationService;
+
 struct TradeLine {
     int productId = 0;
     int quantity = 0;
@@ -15,6 +17,8 @@ struct TradeLine {
 class TradeService
 {
 public:
+    explicit TradeService(AuthorizationService& authorization);
+
     [[nodiscard]] RepositoryResult<int> postSale(
         const QString& reference, int customerId, int userId, const QString& date,
         const QList<TradeLine>& lines, const QString& notes) const;
@@ -22,6 +26,7 @@ public:
         const QString& reference, int supplierId, int userId, const QString& date,
         const QList<TradeLine>& lines, const QString& notes) const;
 private:
+    AuthorizationService& m_authorization;
     [[nodiscard]] RepositoryResult<int> post(bool purchase, const QString& reference,
         int partyId, int userId, const QString& date, const QList<TradeLine>& lines,
         const QString& notes) const;

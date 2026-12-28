@@ -128,6 +128,28 @@ RepositoryResult<void> AuthorizationService::requireAuthenticated() const
     return RepositoryResult<void>::successResult();
 }
 
+RepositoryResult<void> AuthorizationService::requireActor(int actorId) const
+{
+    if (actorId <= 0) {
+        return RepositoryResult<void>::failureResult(
+            QStringLiteral("A valid actor ID is required."));
+    }
+
+    const auto actor = currentActor();
+    if (!actor.success) {
+        return RepositoryResult<void>::failureResult(actor.error);
+    }
+    if (actor.value.id() != actorId) {
+        return RepositoryResult<void>::failureResult(
+            QStringLiteral("Actor does not match the active session."));
+    }
+    const auto role = currentRole();
+    if (!role.success) {
+        return RepositoryResult<void>::failureResult(role.error);
+    }
+    return RepositoryResult<void>::successResult();
+}
+
 RepositoryResult<void> AuthorizationService::requireAdministrator() const
 {
     const auto administrator = isAdministrator();

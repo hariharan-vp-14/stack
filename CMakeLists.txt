@@ -85,6 +85,9 @@ add_library(SmartStockCore STATIC
     src/database/migrations/CreditQuantityIntegrityMigration.cpp
     src/database/migrations/CreditQuantityBoundaryMigration.cpp
     src/database/migrations/CreditNoteLifecycleMigration.cpp
+    src/database/migrations/CreditNoteIntegrityMigration.cpp
+    src/database/migrations/AuditLogReplaceProtectionMigration.cpp
+    src/database/migrations/ApplicationSettingsRecursiveTriggerMigration.cpp
 )
 
 target_include_directories(SmartStockCore PUBLIC

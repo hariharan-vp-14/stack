@@ -8,12 +8,28 @@
 #include "smartstock/repositories/PaymentRepository.h"
 #include "smartstock/repositories/RefundRepository.h"
 #include "smartstock/repositories/AuditRepository.h"
+#include "smartstock/services/AuthorizationService.h"
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
 
 namespace smartstock {
 namespace {
+RepositoryResult<void> authorizeCreditOperation(
+    const AuthorizationService& authorization,
+    int actorId)
+{
+    using R = RepositoryResult<void>;
+    if (actorId <= 0) {
+        return R::failureResult(QStringLiteral("A valid credit-note actor is required."));
+    }
+    const auto actor = authorization.requireActor(actorId);
+    if (!actor.success) {
+        return actor;
+    }
+    return authorization.requireAdministrator();
+}
+
 template<class Work>
 RepositoryResult<int> atomicDocument(Work work)
 {
@@ -33,9 +49,19 @@ RepositoryResult<int> audited(RepositoryResult<int> result,int user,const QStrin
     return audit.success ? result : RepositoryResult<int>::failureResult(audit.error);
 }
 }
+
+DocumentService::DocumentService(AuthorizationService& authorization)
+    : m_authorization(authorization)
+{
+}
+
 RepositoryResult<int> DocumentService::issueInvoice(int saleId,const QString& number,
     const QString& date,const QString& due,const QString& notes,int userId) const
 {
+    const auto actorAuthorization = m_authorization.requireActor(userId);
+    if (!actorAuthorization.success) {
+        return RepositoryResult<int>::failureResult(actorAuthorization.error);
+    }
     return atomicDocument([&]() -> RepositoryResult<int> {
         using R=RepositoryResult<int>;
         const auto sale=SalesRepository().findById(saleId);
@@ -64,8 +90,13 @@ RepositoryResult<int> DocumentService::issueInvoice(int saleId,const QString& nu
 RepositoryResult<int> DocumentService::creditEntireInvoice(int id,const QString& number,
     const QString& date,const QString& reason,int userId) const
 {
+    const auto authorization = authorizeCreditOperation(m_authorization, userId);
+    if (!authorization.success) {
+        return RepositoryResult<int>::failureResult(authorization.error);
+    }
     return atomicDocument([&]() -> RepositoryResult<int> {
         using R=RepositoryResult<int>;
+        constexpr qlonglong max = std::numeric_limits<qlonglong>::max();
         const auto invoice=InvoiceRepository().findById(id);
         if (!invoice.success) return R::failureResult(invoice.error);
         const auto& i=invoice.value;
@@ -73,11 +104,22 @@ RepositoryResult<int> DocumentService::creditEntireInvoice(int id,const QString&
             return R::failureResult(QStringLiteral("Select a finalized invoice."));
         const auto items=InvoiceRepository().findItemsByInvoiceId(id);
         if (!items.success) return R::failureResult(items.error);
-        CreditNoteRepository credits;
+        CreditNoteRepository credits(m_authorization);
         const auto created=credits.createCreditNote(number,id,i.customerId(),0,0,date,QStringLiteral("DRAFT"),
             i.subtotalMinor(),i.taxMinor(),i.discountMinor(),i.totalMinor(),reason,{},userId);
         if (!created.success) return created;
         for (const auto& item : items.value) {
+            if (item.quantity() <= 0 ||
+                item.unitSellingPriceMinor() < 0 ||
+                item.unitSellingPriceMinor() > max / item.quantity() ||
+                item.discountMinor() < 0 ||
+                item.discountMinor() >
+                    item.unitSellingPriceMinor() * item.quantity() ||
+                item.taxRateBasisPoints() < 0 ||
+                item.taxRateBasisPoints() > 10000) {
+                return R::failureResult(
+                    QStringLiteral("Invalid original invoice item."));
+            }
             QSqlDatabase db =
                 QSqlDatabase::database(QStringLiteral("smartstock"), false);
             QSqlQuery credited(db);
@@ -94,9 +136,11 @@ RepositoryResult<int> DocumentService::creditEntireInvoice(int id,const QString&
                 return R::failureResult(
                     QStringLiteral("Unable to verify credited quantity."));
             }
-            const int activeCredited =
-                credited.value(0).toInt();
-            if (activeCredited + item.quantity() > item.quantity()) {
+            bool quantityOk = false;
+            const qlonglong activeCredited =
+                credited.value(0).toLongLong(&quantityOk);
+            if (!quantityOk || activeCredited < 0 ||
+                activeCredited > item.quantity() || activeCredited != 0) {
                 return R::failureResult(
                     QStringLiteral(
                         "Credit quantity exceeds the remaining "
@@ -113,8 +157,12 @@ RepositoryResult<int> DocumentService::creditEntireInvoice(int id,const QString&
 }
 RepositoryResult<void> DocumentService::voidCreditNote(int id,int userId) const
 {
+    const auto authorization = authorizeCreditOperation(m_authorization, userId);
+    if (!authorization.success) {
+        return RepositoryResult<void>::failureResult(authorization.error);
+    }
     auto result=atomicDocument([&]() -> RepositoryResult<int> {
-        auto repo=CreditNoteRepository();
+        auto repo=CreditNoteRepository(m_authorization);
         const auto found=repo.findById(id);
         if (!found.success) return RepositoryResult<int>::failureResult(found.error);
         const auto& n=found.value;
@@ -128,6 +176,16 @@ RepositoryResult<void> DocumentService::voidCreditNote(int id,int userId) const
 RepositoryResult<int> DocumentService::recordPayment(int sale,int purchase,const QString& ref,
     qlonglong amount,const QString& method,const QString& date,const QString& notes,int user) const
 {
+    const auto actorAuthorization = m_authorization.requireActor(user);
+    if (!actorAuthorization.success) {
+        return RepositoryResult<int>::failureResult(actorAuthorization.error);
+    }
+    if (purchase > 0) {
+        const auto administrator = m_authorization.requireAdministrator();
+        if (!administrator.success) {
+            return RepositoryResult<int>::failureResult(administrator.error);
+        }
+    }
     return atomicDocument([&]() -> RepositoryResult<int> {
         return audited(PaymentRepository().createPayment(sale,purchase,ref,amount,method,QStringLiteral("COMPLETED"),date,{},notes,user),
             user,QStringLiteral("RECORD"),QStringLiteral("PAYMENT"));
@@ -136,6 +194,14 @@ RepositoryResult<int> DocumentService::recordPayment(int sale,int purchase,const
 RepositoryResult<int> DocumentService::recordRefund(int payment,const QString& ref,qlonglong amount,
     const QString& method,const QString& reason,const QString& date,int user) const
 {
+    const auto actorAuthorization = m_authorization.requireActor(user);
+    if (!actorAuthorization.success) {
+        return RepositoryResult<int>::failureResult(actorAuthorization.error);
+    }
+    const auto administrator = m_authorization.requireAdministrator();
+    if (!administrator.success) {
+        return RepositoryResult<int>::failureResult(administrator.error);
+    }
     return atomicDocument([&]() -> RepositoryResult<int> {
         return audited(RefundRepository().createRefund(payment,ref,amount,method,QStringLiteral("COMPLETED"),reason,date,{},user),
             user,QStringLiteral("RECORD"),QStringLiteral("REFUND"));
@@ -145,6 +211,10 @@ RepositoryResult<int> DocumentService::recordRefund(int payment,const QString& r
 RepositoryResult<int> DocumentService::creditItems(int id,const QString& number,const QString& date,
     const QString& reason,int user,const QList<CreditLine>& lines) const
 {
+    const auto authorization = authorizeCreditOperation(m_authorization, user);
+    if (!authorization.success) {
+        return RepositoryResult<int>::failureResult(authorization.error);
+    }
     return atomicDocument([&]() -> RepositoryResult<int> {
         using R=RepositoryResult<int>;
         if (lines.isEmpty()) return R::failureResult(QStringLiteral("Select at least one invoice item."));
@@ -198,8 +268,12 @@ RepositoryResult<int> DocumentService::creditItems(int id,const QString& number,
                     return R::failureResult(
                         QStringLiteral("Unable to verify credited quantity."));
                 }
-                const int activeCredited = credited.value(0).toInt();
-                if (line.quantity > item.quantity() - activeCredited) {
+                bool quantityOk = false;
+                const qlonglong activeCredited =
+                    credited.value(0).toLongLong(&quantityOk);
+                if (!quantityOk || activeCredited < 0 ||
+                    activeCredited > item.quantity() ||
+                    line.quantity > item.quantity() - activeCredited) {
                     return R::failureResult(
                         QStringLiteral(
                             "Credit quantity exceeds the remaining "
@@ -217,7 +291,7 @@ RepositoryResult<int> DocumentService::creditItems(int id,const QString& number,
             if (!matched) return R::failureResult(QStringLiteral("Item does not belong to the invoice."));
         }
         if (net>max-tax) return R::failureResult(QStringLiteral("Credit total is too large."));
-        CreditNoteRepository repo;
+        CreditNoteRepository repo(m_authorization);
         auto created=repo.createCreditNote(number,id,inv.customerId(),0,0,date,QStringLiteral("DRAFT"),
             net,tax,0,net+tax,reason,{},user);
         if (!created.success) return created;

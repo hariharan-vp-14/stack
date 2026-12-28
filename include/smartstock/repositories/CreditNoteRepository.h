@@ -7,9 +7,13 @@
 #include <QtSql/QSqlQuery>
 #include <vector>
 namespace smartstock {
+class AuthorizationService;
+
 class CreditNoteRepository {
 public:
  explicit CreditNoteRepository(QString connectionName=QStringLiteral("smartstock"));
+ CreditNoteRepository(AuthorizationService& authorization,
+     QString connectionName=QStringLiteral("smartstock"));
  RepositoryResult<int> createCreditNote(const QString&,int,int,int,int,const QString&,const QString&,qlonglong,qlonglong,qlonglong,qlonglong,const QString&,const QString&,int);
  RepositoryResult<CreditNote> findById(int)const;
  RepositoryResult<std::vector<CreditNote>> findAll()const;
@@ -23,11 +27,13 @@ public:
  RepositoryResult<void> removeCreditNoteItem(int);
  RepositoryResult<void> deleteCreditNote(int);
 private:
+ RepositoryResult<void> authorizeLifecycleMutation() const;
  bool validateStatus(const QString&,QString&)const;
  QString rollbackFailure(QSqlDatabase&,const QString&)const;
  RepositoryResult<void> recalc(QSqlDatabase&,int);
  CreditNote creditNoteFromQuery(const QSqlQuery&)const;
  CreditNoteItem itemFromQuery(const QSqlQuery&)const;
  QString m_connectionName;
+ AuthorizationService* m_authorization = nullptr;
 };
 }

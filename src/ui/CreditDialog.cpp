@@ -1,5 +1,6 @@
 #include "smartstock/ui/CreditDialog.h"
 #include "smartstock/services/DocumentService.h"
+#include "smartstock/services/AuthorizationService.h"
 #include "smartstock/repositories/InvoiceRepository.h"
 #include <QDate>
 #include <QDialog>
@@ -15,8 +16,13 @@
 #include <QVBoxLayout>
 
 namespace smartstock {
-bool showCreditDialog(int invoiceId,int userId,QWidget* parent)
+bool showCreditDialog(int invoiceId,int userId,AuthorizationService& authorization,QWidget* parent)
 {
+    const auto authorized = authorization.requireAdministrator();
+    if (!authorized.success) {
+        QMessageBox::warning(parent,QObject::tr("Credit note"),authorized.error);
+        return false;
+    }
     const auto items=InvoiceRepository().findItemsByInvoiceId(invoiceId);
     if (!items.success || items.value.empty()) {
         QMessageBox::warning(parent,QObject::tr("Credit note"),items.success?QObject::tr("Invoice has no items."):items.error);
@@ -59,7 +65,7 @@ bool showCreditDialog(int invoiceId,int userId,QWidget* parent)
             QMessageBox::warning(&dialog,QObject::tr("Credit note"),QObject::tr("Enter a reason and at least one quantity.")); return;
         }
         if (QMessageBox::question(&dialog,QObject::tr("Credit note"),QObject::tr("Issue this credit note?"))!=QMessageBox::Yes) return;
-        auto result=DocumentService().creditItems(invoiceId,reference->text(),QDate::currentDate().toString(Qt::ISODate),reason->text(),userId,lines);
+        auto result=DocumentService(authorization).creditItems(invoiceId,reference->text(),QDate::currentDate().toString(Qt::ISODate),reason->text(),userId,lines);
         if (!result.success) { QMessageBox::warning(&dialog,QObject::tr("Credit note"),result.error); return; }
         dialog.accept();
     });

@@ -1,5 +1,7 @@
 #pragma once
 class QWidget;
 namespace smartstock {
-bool showReturnDialog(bool purchase, int sourceId, int userId, QWidget* parent);
+class AuthorizationService;
+bool showReturnDialog(bool purchase, int sourceId, int userId,
+    AuthorizationService& authorization, QWidget* parent);
 }

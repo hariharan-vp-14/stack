@@ -1,5 +1,6 @@
 #include "smartstock/ui/ReturnDialog.h"
 #include "smartstock/services/ReturnService.h"
+#include "smartstock/services/AuthorizationService.h"
 #include "smartstock/repositories/SalesRepository.h"
 #include "smartstock/repositories/PurchaseRepository.h"
 #include "smartstock/repositories/ProductRepository.h"
@@ -19,7 +20,8 @@
 #include <QHBoxLayout>
 
 namespace smartstock {
-bool showReturnDialog(bool purchase,int sourceId,int userId,QWidget* parent)
+bool showReturnDialog(bool purchase,int sourceId,int userId,
+    AuthorizationService& authorization,QWidget* parent)
 {
     struct Item { int id; int quantity; int product; };
     QList<Item> items;
@@ -92,7 +94,7 @@ bool showReturnDialog(bool purchase,int sourceId,int userId,QWidget* parent)
         if (lines.isEmpty()) { QMessageBox::warning(&dialog,QObject::tr("Return"),QObject::tr("Add at least one item.")); return; }
         if (QMessageBox::question(&dialog,QObject::tr("Confirm return"),purchase?
             QObject::tr("Complete this return and remove stock?"):QObject::tr("Complete this return and restore stock?"))!=QMessageBox::Yes) return;
-        auto result=ReturnService().complete(purchase,sourceId,userId,reference->text(),
+        auto result=ReturnService(authorization).complete(purchase,sourceId,userId,reference->text(),
             QDate::currentDate().toString(Qt::ISODate),reason->text(),lines);
         if (!result.success) { QMessageBox::warning(&dialog,QObject::tr("Return"),result.error); return; }
         dialog.accept();

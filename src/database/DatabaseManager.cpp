@@ -115,6 +115,26 @@ bool DatabaseManager::configureSqlite()
     }
 
     pragmaQuery.finish();
+    if (!pragmaQuery.exec(QStringLiteral("PRAGMA recursive_triggers = ON;"))) {
+        m_lastError = sqliteErrorMessage(
+            m_database, QStringLiteral("enable recursive trigger enforcement"));
+        return false;
+    }
+
+    pragmaQuery.finish();
+    if (!pragmaQuery.exec(QStringLiteral("PRAGMA recursive_triggers;")) ||
+        !pragmaQuery.next() ||
+        pragmaQuery.value(0).toInt() != 1) {
+        m_lastError = sqliteErrorMessage(
+            m_database, QStringLiteral("verify recursive trigger enforcement"));
+        if (!m_database.lastError().isValid()) {
+            m_lastError = QStringLiteral(
+                "SQLite recursive trigger verification returned an unexpected value.");
+        }
+        return false;
+    }
+
+    pragmaQuery.finish();
     if (!pragmaQuery.exec(QStringLiteral("PRAGMA foreign_keys;")) ||
         !pragmaQuery.next() ||
         pragmaQuery.value(0).toInt() != 1) {

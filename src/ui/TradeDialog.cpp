@@ -1,5 +1,6 @@
 #include "smartstock/ui/TradeDialog.h"
 #include "smartstock/services/TradeService.h"
+#include "smartstock/services/AuthorizationService.h"
 #include "smartstock/repositories/ProductRepository.h"
 #include "smartstock/repositories/CustomerRepository.h"
 #include "smartstock/repositories/SupplierRepository.h"
@@ -33,7 +34,9 @@ bool minor(const QString& s, qlonglong& n)
     return true;
 }
 }
-TradeDialog::TradeDialog(bool purchase, int userId, QWidget* parent) : QDialog(parent)
+TradeDialog::TradeDialog(bool purchase, int userId,
+    AuthorizationService& authorization, QWidget* parent)
+    : QDialog(parent), m_authorization(authorization)
 {
     setWindowTitle(purchase?tr("Receive purchase"):tr("Complete sale"));
     resize(760,560);
@@ -124,7 +127,7 @@ TradeDialog::TradeDialog(bool purchase, int userId, QWidget* parent) : QDialog(p
         }
         if (QMessageBox::question(this,tr("Confirm"),purchase?tr("Receive this purchase and increase stock?"):
             tr("Complete this sale and deduct stock?"))!=QMessageBox::Yes) return;
-        TradeService service;
+        TradeService service(m_authorization);
         const auto result=purchase
             ? service.receivePurchase(reference->text(),party->currentData().toInt(),userId,date->date().toString(Qt::ISODate),m_lines,notes->text())
             : service.postSale(reference->text(),party->currentData().toInt(),userId,date->date().toString(Qt::ISODate),m_lines,notes->text());

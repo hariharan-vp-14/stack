@@ -3,11 +3,17 @@
 #include "smartstock/repositories/SalesRepository.h"
 #include "smartstock/repositories/PurchaseRepository.h"
 #include "smartstock/repositories/ProductRepository.h"
+#include "smartstock/services/AuthorizationService.h"
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <limits>
 
 namespace smartstock {
+TradeService::TradeService(AuthorizationService& authorization)
+    : m_authorization(authorization)
+{
+}
+
 RepositoryResult<int> TradeService::postSale(const QString& ref, int party, int user,
     const QString& date, const QList<TradeLine>& lines, const QString& notes) const
 {
@@ -22,6 +28,16 @@ RepositoryResult<int> TradeService::post(bool purchase, const QString& ref, int 
     int user, const QString& date, const QList<TradeLine>& lines, const QString& notes) const
 {
     using Result = RepositoryResult<int>;
+    const auto actorAuthorization = m_authorization.requireActor(user);
+    if (!actorAuthorization.success) {
+        return Result::failureResult(actorAuthorization.error);
+    }
+    if (purchase) {
+        const auto administrator = m_authorization.requireAdministrator();
+        if (!administrator.success) {
+            return Result::failureResult(administrator.error);
+        }
+    }
     if (lines.isEmpty()) return Result::failureResult(QStringLiteral("Add at least one item."));
     constexpr auto limit = std::numeric_limits<qlonglong>::max();
     qlonglong subtotal=0, tax=0;

@@ -1,5 +1,6 @@
 #pragma once
 class QWidget;
 namespace smartstock {
-bool showCreditDialog(int invoiceId,int userId,QWidget* parent);
+class AuthorizationService;
+bool showCreditDialog(int invoiceId,int userId,AuthorizationService& authorization,QWidget* parent);
 }

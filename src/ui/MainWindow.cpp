@@ -247,7 +247,7 @@ void MainWindow::addPage(const QString& name, const QStringList& columns, bool e
                 ? m_authorization->requireAdministrator()
                 : m_authorization->requireAuthenticated();
             if (!authorization.success) { report(this, authorization.error); return; }
-            TradeDialog dialog(purchase,m_user.id(),this);
+            TradeDialog dialog(purchase,m_user.id(),*m_authorization,this);
             if (dialog.exec() == QDialog::Accepted) refresh();
         });
     }
@@ -277,7 +277,7 @@ void MainWindow::addPage(const QString& name, const QStringList& columns, bool e
             if (!authorization.success) { report(this, authorization.error); return; }
             const int id=selectedId(purchase?tr("Purchases"):tr("Sales"));
             if (!id) { report(this,tr("Select a record first.")); return; }
-            if (showReturnDialog(purchase,id,m_user.id(),this)) refresh();
+            if (showReturnDialog(purchase,id,m_user.id(),*m_authorization,this)) refresh();
         });
     }
     if (name == tr("Sales")) {
@@ -290,9 +290,11 @@ void MainWindow::addPage(const QString& name, const QStringList& columns, bool e
         auto* partial=new QPushButton(tr("Credit selected items"),page);
         actions->addWidget(partial);
         connect(partial,&QPushButton::clicked,this,[this] {
+            const auto authorization = m_authorization->requireAdministrator();
+            if (!authorization.success) { report(this, authorization.error); return; }
             const int id=selectedId(tr("Invoices"));
             if (!id) { report(this,tr("Select an invoice first.")); return; }
-            if (showCreditDialog(id,m_user.id(),this)) refresh();
+            if (showCreditDialog(id,m_user.id(),*m_authorization,this)) refresh();
         });
     }
     if (name == tr("Invoices") && m_admin)
@@ -596,7 +598,7 @@ void MainWindow::documentAction(const QString& action)
         const auto authorization = m_authorization->requireAdministrator();
         if (!authorization.success) { report(this, authorization.error); return; }
         if (QMessageBox::question(this,tr("Void credit note"),tr("Void the selected credit note?"))!=QMessageBox::Yes) return;
-        auto r=DocumentService().voidCreditNote(id,m_user.id());
+        auto r=DocumentService(*m_authorization).voidCreditNote(id,m_user.id());
         if (!r.success) report(this,r.error); else refresh();
         return;
     }
@@ -651,10 +653,10 @@ void MainWindow::documentAction(const QString& action)
         }
         const QString ref=e.value(tr("Reference")), notes=e.value(tr("Notes"));
         RepositoryResult<int> result;
-        if (invoice) result=DocumentService().issueInvoice(id,ref,date,due,notes,m_user.id());
+        if (invoice) result=DocumentService(*m_authorization).issueInvoice(id,ref,date,due,notes,m_user.id());
         else if (credit) {
             if (QMessageBox::question(this,title,tr("Issue a credit for the full invoice value?"))!=QMessageBox::Yes) continue;
-            result=DocumentService().creditEntireInvoice(id,ref,date,e.value(tr("Reason")),m_user.id());
+            result=DocumentService(*m_authorization).creditEntireInvoice(id,ref,date,e.value(tr("Reason")),m_user.id());
         } else {
             qlonglong amount=0;
             if (!parseMoney(e.value(tr("Amount")),amount) || amount<=0) {
@@ -664,9 +666,9 @@ void MainWindow::documentAction(const QString& action)
             const QString method=methods.value(e.selected(tr("Method"))-1);
             if (refund) {
                 // Refunds require a reason.
-                result=DocumentService().recordRefund(id,ref,amount,method,notes,date,m_user.id());
+                result=DocumentService(*m_authorization).recordRefund(id,ref,amount,method,notes,date,m_user.id());
             } else {
-                result=DocumentService().recordPayment(purchase?0:id,purchase?id:0,ref,amount,method,date,notes,m_user.id());
+                result=DocumentService(*m_authorization).recordPayment(purchase?0:id,purchase?id:0,ref,amount,method,date,notes,m_user.id());
             }
         }
         if (!result.success) { report(this,result.error); continue; }
